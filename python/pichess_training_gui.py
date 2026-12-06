@@ -143,8 +143,10 @@ class TrainingGUI:
 
     def _build(self):
         self.root.title("pi子棋 · 训练")
-        self.root.geometry("1140x715")
-        self.root.minsize(870, 625)
+        max_width, max_height = self.root.maxsize()
+        width, height = min(1140, max_width), min(715, max_height)
+        self.root.geometry(f"{width}x{height}")
+        self.root.minsize(min(870, width), min(625, height))
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         style = ttk.Style(self.root)
         style.theme_use("clam")
@@ -154,11 +156,13 @@ class TrainingGUI:
 
         surface = ttk.Frame(self.root, padding=(20, 15))
         surface.pack(fill="both", expand=True)
-        ttk.Label(surface, text="pi子棋训练", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(surface, textvariable=self.profile_name).pack(anchor="w", pady=(3, 12))
+        surface.columnconfigure(0, weight=1)
+        surface.rowconfigure(2, weight=1)
+        ttk.Label(surface, text="pi子棋训练", style="Title.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(surface, textvariable=self.profile_name).grid(row=1, column=0, sticky="w", pady=(3, 12))
 
         body = ttk.Frame(surface)
-        body.pack(fill="both", expand=True)
+        body.grid(row=2, column=0, sticky="nsew")
         controls = ttk.Frame(body, width=445)
         controls.pack(side="left", fill="y", padx=(0, 16))
         controls.pack_propagate(False)
@@ -169,7 +173,6 @@ class TrainingGUI:
         ttk.Entry(directory, textvariable=self.entries["run_dir"]).pack(side="left", fill="x", expand=True)
 
         tabs = ttk.Notebook(controls)
-        tabs.pack(fill="both", expand=True)
         for title, fields in GROUPS.items():
             page = ttk.Frame(tabs, padding=10)
             page.columnconfigure(1, weight=1)
@@ -182,7 +185,8 @@ class TrainingGUI:
                           wraplength=260, justify="left").grid(row=len(fields), columnspan=2, sticky="w", pady=(10, 0))
 
         profiles = ttk.Frame(controls)
-        profiles.pack(fill="x", pady=(10, 0))
+        profiles.pack(side="bottom", fill="x", pady=(10, 0))
+        tabs.pack(fill="both", expand=True)
         for label, command in (("打开配置", self.open_profile), ("另存配置", self.save_profile),
                                ("保存为默认", self.save_default)):
             ttk.Button(profiles, text=label, command=command).pack(side="left", padx=(0, 6))
@@ -198,15 +202,16 @@ class TrainingGUI:
         self.log.pack(fill="both", expand=True)
 
         footer = ttk.Frame(surface)
-        footer.pack(fill="x", pady=(12, 0))
-        ttk.Label(footer, textvariable=self.status).pack(side="left")
+        footer.grid(row=3, column=0, sticky="ew", pady=(12, 0))
+        footer.columnconfigure(0, weight=1)
+        ttk.Label(footer, textvariable=self.status).grid(row=0, column=0, sticky="w")
         self.start_button = ttk.Button(footer, text="开始训练", style="Start.TButton", command=self.start)
-        self.start_button.pack(side="right")
+        self.start_button.grid(row=0, column=3)
         self.train_only_button = ttk.Button(footer, text="仅训练一代（跳过自对弈）",
                                             command=lambda: self.start(train_only=True))
-        self.train_only_button.pack(side="right", padx=(8, 8))
+        self.train_only_button.grid(row=0, column=2, padx=8)
         self.stop_button = ttk.Button(footer, text="停止", command=self.stop, state="disabled")
-        self.stop_button.pack(side="right", padx=(0, 8))
+        self.stop_button.grid(row=0, column=1, padx=(0, 8))
 
     def _pick_directory(self):
         path = filedialog.askdirectory(parent=self.root, initialdir=self.entries["run_dir"].get())
