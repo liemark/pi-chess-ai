@@ -1,0 +1,15 @@
+#pragma once
+
+#include "game.h"
+
+extern "C" {
+PI_API void* mcts_create(int games, uint32_t seed);
+PI_API void mcts_destroy(void* batch);
+PI_API void mcts_seed(void* batch, int game, uint32_t seed);
+PI_API void mcts_start(void* batch, int game, const Board* board, int simulations, bool noise);
+PI_API int mcts_requests(void* batch, Board* boards);
+PI_API void mcts_feed(void* batch, const float* logits, const float* values);
+PI_API bool mcts_policy(void* batch, int game, float* policy);
+PI_API int mcts_root_stats(void* batch, int game, float* q_values, int* visits);
+PI_API void mcts_root_proofs(void* batch, int game, int* outcomes, int* plies);
+}

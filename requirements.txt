@@ -1,0 +1,5 @@
+numpy>=1.26
+torch>=2.6
+onnx>=1.16
+onnxruntime>=1.18
+tensorrt>=10.8,<11
