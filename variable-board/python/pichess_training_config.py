@@ -23,9 +23,15 @@ FIELDS = {
 }
 
 
-def size_batch_limit(limit, board_size):
-    # Dense attention work per position grows with the fourth power of board width.
-    return max(1, limit * DEFAULT_BOARD_SIZE**4 // max(DEFAULT_BOARD_SIZE, board_size)**4)
+def size_batch_limit(limit, board_size, *, training=False):
+    # Activations and MCTS trees also consume memory. Size batches by board cells.
+    reference = DEFAULT_BOARD_SIZE if training else 13
+    count = max(1, limit * reference**2 // max(reference, board_size)**2)
+    return count if count == limit or count < 16 else count // 16 * 16
+
+
+def position_goal(positions, games, parallel, sizes):
+    return positions if positions or games else 8 * parallel * len(sizes)
 
 
 def parse_board_sizes(text):
@@ -78,8 +84,6 @@ def validate_settings(settings, *, train_only=False):
     if not (0 <= settings["rounds"] and settings["games"] >= 0 and settings["positions"] >= 0
             and settings["replay_positions"] > 0):
         raise ValueError("训练代数和预算必须为非负数，滑窗必须大于零。")
-    if not train_only and not (settings["games"] or settings["positions"]):
-        raise ValueError("自对弈需要启用局数或局面预算。")
     backend = settings["selfplay_backend"]
     if backend not in SELFPLAY_BACKENDS:
         raise ValueError("自对弈后端须为 torch 或 tensorrt。")

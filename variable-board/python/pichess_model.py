@@ -12,7 +12,7 @@ from pichess_training_config import MODEL_DEFAULTS
 
 
 RUN_DIR = Path(__file__).resolve().parents[1] / "runs" / "variable"
-MODEL_VERSION = 2
+MODEL_VERSION = 3
 INPUT_NAME = "board"
 OUTPUT_NAMES = ("policy", "softpolicy", "value")
 
@@ -155,7 +155,7 @@ class AttnResBlock(nn.Module):
         # LayerScale: 用于稳定极深网络的训练
         self.gamma = nn.Parameter(torch.full((dim,), 1e-5))
 
-    def forward(self, x_stream, board_size):
+    def forward(self, x_stream, board_size, windows=None, shifted=False):
         """
         x_stream: (B, L, N, D) -> Batch, SeqLen, NumStreams, Dim
         """
@@ -166,7 +166,11 @@ class AttnResBlock(nn.Module):
         combined_input = x_stream.mean(dim=2)
 
         # 2. 变换层计算
-        attn_out = self.attn(self.norm1(combined_input), board_size)
+        normalized = self.norm1(combined_input)
+        if windows is None:
+            attn_out = self.attn(normalized, board_size)
+        else:
+            attn_out = windows(normalized, board_size, shifted, self.attn)
         ffn_out = self.mlp(self.norm2(combined_input + attn_out))
         # 增量信息 (New Content)
         delta = (attn_out + ffn_out) * self.gamma
@@ -185,6 +189,46 @@ class AttnResBlock(nn.Module):
         return x_stream_next + delta.unsqueeze(2)
 
 
+class AttentionWindows(nn.Module):
+    """Pack real board squares into contiguous windows. Shift the seams on alternate blocks."""
+
+    def __init__(self):
+        super().__init__()
+        for size in range(10, MAX_BOARD_SIZE + 1):
+            tile = self.width(size)
+            for shifted in (False, True):
+                offset = tile // 2 if shifted else 0
+                starts = list(range(-offset, size, tile))
+                squares, restore = [], [0] * size**2
+                for top in starts:
+                    for left in starts:
+                        # Slide edge windows inwards. Each query owns one output even
+                        # where windows overlap, and no padded key enters a softmax.
+                        y0 = min(max(top, 0), size - tile)
+                        x0 = min(max(left, 0), size - tile)
+                        base = len(squares)
+                        for y in range(y0, y0 + tile):
+                            for x in range(x0, x0 + tile):
+                                squares.append(y * size + x)
+                                if top <= y < top + tile and left <= x < left + tile:
+                                    restore[y * size + x] = base + (y - y0) * tile + x - x0
+                self.register_buffer(f"take_{size}_{int(shifted)}", torch.tensor(squares), persistent=False)
+                self.register_buffer(f"back_{size}_{int(shifted)}", torch.tensor(restore), persistent=False)
+
+    @staticmethod
+    def width(size):
+        return math.ceil(size / math.ceil(size / 8))
+
+    def forward(self, x, size, shifted, attention):
+        batch, _, dim = x.shape
+        tile = self.width(size)
+        take = getattr(self, f"take_{size}_{int(shifted)}")
+        back = getattr(self, f"back_{size}_{int(shifted)}")
+        windows = x.index_select(1, take).reshape(-1, tile**2, dim)
+        out = attention(windows, tile).reshape(batch, -1, dim)
+        return out.index_select(1, back)
+
+
 class PiChessNet(nn.Module):
     def __init__(
         self,
@@ -198,6 +242,8 @@ class PiChessNet(nn.Module):
             raise ValueError("模型层数、宽度、头数和流数必须为正，且每个注意力头的宽度须为偶数。")
         self.architecture = dict(num_layers=num_layers, num_filters=num_filters, num_heads=num_heads, n_streams=n_streams)
         self.n_streams = n_streams
+        self.local_attention = True
+        self.windows = AttentionWindows()
         self.input_projection = nn.Sequential(
             nn.Linear(NUM_INPUT_CHANNELS + 2, num_filters),
             nn.ReLU(inplace=True),
@@ -229,8 +275,9 @@ class PiChessNet(nn.Module):
         tokens = torch.cat([planes, coords], dim=1).flatten(2).transpose(1, 2)
         tokens = self.input_projection(tokens)
         streams = tokens.unsqueeze(2).repeat(1, 1, self.n_streams, 1)
-        for block in self.blocks:
-            streams = block(streams, board_size)
+        for i, block in enumerate(self.blocks):
+            local = self.local_attention and board_size > 9 and i + 1 < len(self.blocks)
+            streams = block(streams, board_size, self.windows if local else None, bool(i % 2))
         tokens = self.final_norm(streams.mean(dim=2))
         policy, softpolicy = self.policy_head(tokens).transpose(1, 2).chunk(2, dim=1)
         action_count = len(Action) * board_size**2
@@ -250,20 +297,21 @@ def encode_boards(boards, count=None):
 
 def save_checkpoint(path, model, generation):
     temporary = path.with_suffix(".tmp")
-    torch.save({"version": MODEL_VERSION, "generation": generation, "architecture": model.architecture,
+    torch.save({"version": MODEL_VERSION if model.local_attention else 2, "generation": generation, "architecture": model.architecture,
                 "weights": model.state_dict()}, temporary)
     temporary.replace(path)
 
 
 def load_checkpoint(path, device="cpu"):
     checkpoint = torch.load(path, map_location=device, weights_only=True)
-    if checkpoint.get("version") != MODEL_VERSION:
+    if checkpoint.get("version") not in (2, MODEL_VERSION):
         raise ValueError(f"需要可变棋盘版的 PyTorch 检查点：{path}")
     weights = checkpoint["weights"]
     architecture = checkpoint.get("architecture")
     if not isinstance(architecture, dict) or architecture.keys() != MODEL_DEFAULTS.keys():
         raise ValueError(f"模型结构参数不兼容：{path}")
     model = PiChessNet(**architecture).to(device)
+    model.local_attention = checkpoint["version"] == MODEL_VERSION
     model.load_state_dict(weights)
     return model.eval()
 
@@ -288,3 +336,52 @@ class TorchBackend:
     @torch.inference_mode()
     def __call__(self, inputs):
         return self.network(inputs.to(device=self.device, dtype=self.dtype))
+
+
+class SelfplayTorchBackend(TorchBackend):
+    """Replay hot inference shapes without relaunching every layer from Python."""
+
+    def __init__(self, path):
+        super().__init__(path, cuda_dtype=torch.float16)
+        self.size = None
+        self.graphs = {}
+        self.calls = {}
+
+    @torch.inference_mode()
+    def __call__(self, inputs):
+        count, channels, size, _ = inputs.shape
+        if self.size != size:
+            self.graphs.clear()
+            self.calls.clear()
+            self.size = size
+        if self.device.type != "cuda":
+            return super().__call__(inputs)
+        # Round short tails up to a reusable shape. Ignore one-off requests.
+        bucket = next((b for b in (1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256) if count <= b), count)
+        if bucket not in self.graphs:
+            hits = self.calls.get(bucket, 0) + 1
+            self.calls[bucket] = hits
+            if hits < 8 or bucket > 256:
+                return super().__call__(inputs)
+            try:
+                fixed = torch.zeros(bucket, channels, size, size, device=self.device, dtype=self.dtype)
+                stream = torch.cuda.Stream(device=self.device)
+                stream.wait_stream(torch.cuda.current_stream(self.device))
+                with torch.cuda.stream(stream):
+                    self.network(fixed)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    outputs = self.network(fixed)
+                self.graphs[bucket] = (fixed, graph, outputs)
+            except (RuntimeError, torch.OutOfMemoryError) as error:
+                # Some CUDA builds/operators do not support capture.
+                print(f"  {size}×{size} 批量 {bucket} 使用普通 PyTorch 推理：{error}", flush=True)
+                self.graphs[bucket] = None
+        entry = self.graphs[bucket]
+        if entry is None:
+            return super().__call__(inputs)
+        fixed, graph, outputs = entry
+        fixed[:count].copy_(inputs)
+        graph.replay()
+        # The search consumes these views before requesting its next batch.
+        return tuple(output[:count] for output in outputs)

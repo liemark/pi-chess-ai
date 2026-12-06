@@ -1,6 +1,7 @@
 from collections import deque
 from dataclasses import dataclass, field
-from itertools import islice
+from itertools import count, islice
+from math import ceil
 from time import monotonic
 
 import numpy as np
@@ -75,6 +76,50 @@ def selfplay_groups(game_ids, board_sizes, weights, parallel, seed):
         if not queue:
             del queues[size]
         yield size, group, min(limit, count)
+
+
+@dataclass
+class SizeHistory:
+    positions: int = 0
+    games: float = 0
+    timed_games: float = 0
+    seconds: float = 0
+
+    def add(self, stats, take=None):
+        positions = stats["positions"]
+        used = positions if take is None else take
+        fraction = used / positions if positions else 1.0
+        games = len(stats["game_ids"]) * fraction
+        self.positions += used
+        self.games += games
+        if "selfplay_seconds" in stats:
+            self.timed_games += games
+            self.seconds += stats["selfplay_seconds"] * fraction
+
+    def group_length(self, slots, target):
+        # Amortize the straggling games at the end. Limit a long visit to
+        # roughly ten minutes when at least two slot refills fit that budget.
+        if not self.positions:
+            return 2 * slots
+        games = target * self.games / self.positions
+        if self.seconds > 0:
+            games = min(games, 600 * self.timed_games / self.seconds)
+        return min(4 * slots, max(2 * slots, ceil(games)))
+
+
+def position_groups(sizes, weights, parallel, seed, saved, history, replay_positions, goal):
+    """Schedule full same-size waves against the weighted replay position counts."""
+    weights = dict(zip(sizes, weights or [1] * len(sizes)))
+    order = np.random.default_rng(seed).permutation(sizes).tolist()
+    # Disjoint streams let a paused generation reuse the unsaved IDs of each size.
+    streams = {size: count(i + 1, len(sizes)) for i, size in enumerate(sizes)}
+    while True:
+        size = min(order, key=lambda n: (history[n].positions / weights[n], -weights[n]))
+        capacity = size_batch_limit(parallel, size)
+        target = min(goal / 2, replay_positions * weights[size] / (2 * sum(weights.values())))
+        length = history[size].group_length(capacity, target)
+        ids = (i for i in streams[size] if i not in saved)
+        yield size, list(islice(ids, length)), capacity
 
 
 def selfplay_games(backend, game_ids, board_size, parallel, shallow, deep, seed, inference,
@@ -169,7 +214,7 @@ def selfplay_games(backend, game_ids, board_size, parallel, shallow, deep, seed,
     inference.update(started_games=started, finished_games=finished, completed_positions=positions)
 
 
-def save_wave(path, games, generation, wave):
+def save_wave(path, games, generation, wave, *, selfplay_seconds=None):
     """Publish the complete records and sparse training targets together."""
     board_size = games[0].board.size
     if any(game.board.size != board_size for game in games):
@@ -196,6 +241,8 @@ def save_wave(path, games, generation, wave):
               for outcome in (Result.BLACK_WIN, Result.WHITE_WIN, Result.DRAW)}
     counts["board_size"] = board_size
     counts["positions"] = len(positions)
+    if selfplay_seconds is not None:
+        counts["selfplay_seconds"] = selfplay_seconds
     counts["game_ids"] = [game.game_id for game in games]
     records = (
         dict(game.game_record(), format=3, generation=generation, wave=wave, game=game.game_id)

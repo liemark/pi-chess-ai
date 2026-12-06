@@ -3,10 +3,10 @@
 run_dir = "runs/variable"
 selfplay_backend = "torch"
 board_sizes = [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25]
-# Relative probabilities in board_sizes order. An empty list gives equal probabilities.
+# Relative size weights. The default scheduler balances deep positions in the replay window.
 board_size_weights = [1, 1, 1, 1, 1, 7, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
 rounds = 0
-positions = 50000
+positions = 0
 replay_positions = 400000
 games = 0
 parallel = 256

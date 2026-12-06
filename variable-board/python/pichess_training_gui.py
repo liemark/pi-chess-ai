@@ -14,7 +14,7 @@ from tkinter.scrolledtext import ScrolledText
 
 from pichess_training_config import (
     CONFIG, FIELDS, PROJECT, SELFPLAY_BACKENDS, parse_board_sizes, parse_board_size_weights,
-    read_settings, save_settings, validate_settings,
+    position_goal, read_settings, save_settings, validate_settings,
 )
 
 
@@ -22,7 +22,7 @@ GROUPS = {
     "自对弈": (
         ("board_sizes", "棋盘边长（逗号分隔）"),
         ("board_size_weights", "尺寸权重（留空等概率）"),
-        ("positions", "每代深搜局面目标"),
+        ("positions", "每代局面软目标（0 自动）"),
         ("games", "开局上限（0 关闭）"),
         ("parallel", "并行槽位"),
         ("shallow", "浅搜次数"),
@@ -345,8 +345,10 @@ class TrainingGUI:
         self.start_button.configure(state="disabled")
         self.train_only_button.configure(state="disabled")
         self.stop_button.configure(state="normal")
+        goal = position_goal(settings["positions"], settings["games"], settings["parallel"], settings["board_sizes"])
+        budget = f"每代约 {goal:,} 个深搜局面" if goal else f"每代 {settings['games']:,} 局"
         message = (f"跳过自对弈 · 窗口 {settings['replay_positions']:,} · 训练轮数 {settings['epochs']}\n"
-                   if train_only else f"每代 {settings['positions']:,} 个目标局面 · "
+                   if train_only else f"{budget} · "
                    f"窗口 {settings['replay_positions']:,} · {settings['parallel']} 槽\n")
         self._append_log(f"\n输出目录 {settings['run_dir']}\n{message}")
         Thread(target=self._read_output, args=(self.process,), daemon=True).start()
