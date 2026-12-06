@@ -12,7 +12,8 @@ PROJECT = Path(__file__).resolve().parents[1]
 CONFIG = PROJECT / "training.toml"
 MODEL_DEFAULTS = {"num_layers": 4, "num_filters": 128, "num_heads": 4, "n_streams": 2}
 FIELDS = {
-    "run_dir": str, "board_sizes": list, "rounds": int, "positions": int, "replay_positions": int, "games": int,
+    "run_dir": str, "board_sizes": list, "board_size_weights": list,
+    "rounds": int, "positions": int, "replay_positions": int, "games": int,
     "parallel": int, "shallow": int, "deep": int, "deep_probability": float, "opening_moves": int,
     "epochs": int, "batch_size": int, "lr": float, "weight_decay": float, "policy_weight": float,
     "soft_policy_weight": float, "value_weight": float, "soft_policy_temperature": float,
@@ -30,13 +31,20 @@ def parse_board_sizes(text):
     return [int(item.strip()) for item in text.split(",")]
 
 
+def parse_board_size_weights(text):
+    return [int(item.strip()) for item in text.split(",")] if text.strip() else []
+
+
 def read_settings(path=CONFIG):
     path = Path(path).resolve()
-    settings = {**dict.fromkeys(MODEL_DEFAULTS, 0), **tomllib.loads(CONFIG.read_text(encoding="utf-8"))}
+    settings = {"board_size_weights": [], **dict.fromkeys(MODEL_DEFAULTS, 0),
+                **tomllib.loads(CONFIG.read_text(encoding="utf-8"))}
     if path != CONFIG:
         overrides = tomllib.loads(path.read_text(encoding="utf-8"))
         if "run_dir" not in overrides and isinstance(settings.get("run_dir"), str):
             settings["run_dir"] = str((CONFIG.parent / settings["run_dir"]).resolve())
+        if "board_sizes" in overrides and "board_size_weights" not in overrides:
+            settings["board_size_weights"] = []
         settings.update(overrides)
     unknown = settings.keys() - FIELDS.keys()
     missing = FIELDS.keys() - settings.keys()
@@ -60,6 +68,10 @@ def validate_settings(settings, *, train_only=False):
         validate_board_size(size)
     if len(set(sizes)) != len(sizes):
         raise ValueError("棋盘边长不能重复")
+    size_weights = settings["board_size_weights"]
+    if size_weights and (len(size_weights) != len(sizes)
+                         or any(type(weight) is not int or weight <= 0 for weight in size_weights)):
+        raise ValueError("棋盘权重须与边长一一对应，且每项为正整数。留空时等概率抽取。")
     if not settings["run_dir"].strip():
         raise ValueError("请选择训练输出目录")
     if not (0 <= settings["rounds"] and settings["games"] >= 0 and settings["positions"] >= 0

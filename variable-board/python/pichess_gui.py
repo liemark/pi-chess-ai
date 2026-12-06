@@ -180,16 +180,18 @@ class PiChessGUI:
 
         game_options = tk.Frame(sidebar, bg=PANEL)
         game_options.pack(fill="x")
+        game_options.columnconfigure(0, weight=1)
         mode_box = ttk.Combobox(game_options, values=tuple(MODES), textvariable=self.mode,
                                state="readonly", style="Pi.TCombobox", width=13, font=(FONT, 11))
-        mode_box.pack(side="left", fill="x", expand=True)
+        mode_box.grid(row=0, column=0, sticky="ew")
         mode_box.bind("<<ComboboxSelected>>", lambda _: self.new_game())
-        tk.Label(game_options, text="边长", bg=PANEL, fg=TEXT, font=(FONT, 9)).pack(side="left", padx=(8, 4))
+        tk.Label(game_options, text="边长", bg=PANEL, fg=TEXT, font=(FONT, 9)).grid(row=0, column=1, padx=(8, 4))
         sizes = ttk.Combobox(
             game_options, values=tuple(range(MIN_BOARD_SIZE, MAX_BOARD_SIZE + 1)),
-            textvariable=self.size_selection, state="readonly", style="Pi.TCombobox", width=3,
+            textvariable=self.size_selection, state="readonly", style="Pi.TCombobox",
+            font=(FONT, 11), width=7, justify="center",
         )
-        sizes.pack(side="right")
+        sizes.grid(row=0, column=2)
         sizes.bind("<<ComboboxSelected>>", lambda _: self.new_game())
         self.model_label = tk.Label(sidebar, bg=PANEL, fg=MUTED, font=(FONT, 9), anchor="w")
 

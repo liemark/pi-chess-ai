@@ -13,13 +13,14 @@ from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
 from pichess_training_config import (
-    CONFIG, FIELDS, PROJECT, parse_board_sizes, read_settings, save_settings, validate_settings,
+    CONFIG, FIELDS, PROJECT, parse_board_sizes, parse_board_size_weights, read_settings, save_settings, validate_settings,
 )
 
 
 GROUPS = {
     "自对弈": (
         ("board_sizes", "棋盘边长（逗号分隔）"),
+        ("board_size_weights", "尺寸权重（留空等概率）"),
         ("positions", "每代深搜局面目标"),
         ("games", "开局上限（0 关闭）"),
         ("parallel", "并行槽位"),
@@ -224,7 +225,7 @@ class TrainingGUI:
             messagebox.showerror("无法打开配置", str(error), parent=self.root)
             return
         for key, value in settings.items():
-            text = ", ".join(map(str, value)) if key == "board_sizes" else str(value)
+            text = ", ".join(map(str, value)) if FIELDS[key] is list else str(value)
             self.entries[key].set(text)
         self._profile_loaded(path)
 
@@ -234,10 +235,14 @@ class TrainingGUI:
 
     def _settings(self, *, train_only=False):
         settings = {}
+        converters = {
+            "board_sizes": parse_board_sizes,
+            "board_size_weights": parse_board_size_weights,
+        }
         for key, datatype in FIELDS.items():
             try:
                 text = self.entries[key].get().strip()
-                settings[key] = parse_board_sizes(text) if key == "board_sizes" else datatype(text)
+                settings[key] = converters.get(key, datatype)(text)
             except ValueError as error:
                 raise ValueError(f"{key} 的格式无效") from error
         validate_settings(settings, train_only=train_only)
