@@ -1,0 +1,28 @@
+# pi 子棋训练设置，也可以在训练窗口中编辑。
+
+run_dir = "runs/variable"
+board_sizes = [4, 6, 9, 13, 19, 25]
+rounds = 0
+positions = 50000
+replay_positions = 400000
+games = 0
+parallel = 256
+shallow = 200
+deep = 1000
+deep_probability = 0.5
+opening_moves = 10
+epochs = 3
+batch_size = 1024
+lr = 0.0003
+weight_decay = 0.0001
+policy_weight = 1.0
+soft_policy_weight = 8.0
+value_weight = 1.0
+soft_policy_temperature = 4.0
+max_batch = 512
+opt_batch = 0
+seed = 20261205
+num_layers = 4
+num_filters = 128
+num_heads = 0
+n_streams = 0
