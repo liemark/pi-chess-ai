@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.venv/
+c/build/
+python/pichess_core.dll
+python/pichess_core.so
+python/pichess_core.dylib
+python/pichess_search_core.*
+python/pichess_analysis_core.*
+runs/
+*.pt
+*.pth
+*.onnx
+*.onnx.data
+*.plan
+*.npz
+*.cache
