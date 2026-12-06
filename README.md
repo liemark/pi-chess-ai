@@ -74,7 +74,7 @@ python -m pip install -r requirements.txt
 .\train.cmd --run-dir runs/smoke --rounds 2 --positions 300 --replay-positions 1000 --parallel 24 --shallow 24 --deep 96 --batch-size 128
 ```
 
-每代目录含 `model.pt`、`model.onnx`、`model.plan` 和 `metrics.json`。每批 `wave-*` 内的 `games.jsonl.gz` 每行保存一局完整棋谱，包含动作、坐标、搜索预算、结果及获胜连线。`samples.npz` 保存深搜局面、稀疏策略和终局价值标签。
+每代目录含 `model.pt`、`model.onnx`、`model.plan` 和 `metrics.json`。每批自对弈保存为一个 `wave-*.zip`。归档包含逐局记录 `games.jsonl`、批次统计 `stats.json`，以及深搜局面、稀疏策略和终局价值标签的 NumPy 数组。归档在内存压缩完成后一次写入。
 
 ## 网络
 

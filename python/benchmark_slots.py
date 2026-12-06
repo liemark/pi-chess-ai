@@ -12,13 +12,14 @@ import torch
 
 from pichess_game import Board
 from pichess_model import RUN_DIR, latest_generation
+from pichess_replay import wave_files
 from pichess_search import SearchBatch
 from pichess_trt import TensorRTBackend
 
 
 def saved_positions(folder):
     positions = []
-    for path in sorted(folder.glob("wave-*/samples.npz")):
+    for path in wave_files(folder):
         with np.load(path, allow_pickle=False) as data:
             positions.extend(Board.from_buffer_copy(row) for row in data["boards"].reshape(-1, C.sizeof(Board)))
     random = np.random.default_rng(200)

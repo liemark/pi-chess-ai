@@ -1,11 +1,10 @@
 from dataclasses import dataclass, field
-import gzip
-import json
 from time import monotonic
 
 import numpy as np
 
 from pichess_game import Board, Result, coordinate, decode_action
+from pichess_replay import write_wave_archive
 from pichess_search import SearchBatch
 
 
@@ -129,16 +128,8 @@ def selfplay_games(backend, game_ids, parallel, shallow, deep, seed, inference,
     inference.update(started_games=started, finished_games=finished, completed_positions=positions)
 
 
-def save_wave(directory, games, generation, wave):
+def save_wave(path, games, generation, wave):
     """Publish the complete records and sparse training targets together."""
-    staged = directory.with_name("." + directory.name + ".tmp")
-    staged.mkdir(exist_ok=True)
-    with gzip.open(staged / "games.jsonl.gz", "wt", encoding="utf-8") as file:
-        for game in games:
-            record = game.game_record()
-            record.update({"format": 2, "generation": generation, "wave": wave, "game": game.game_id})
-            file.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
-
     positions, rows, probabilities, values = [], [], [], []
     offsets = [0]
     for game in games:
@@ -149,8 +140,7 @@ def save_wave(directory, games, generation, wave):
             probabilities.append(policy)
             offsets.append(offsets[-1] + len(actions))
             values.append(0 if winner is None else (1 if winner == board.turn else -1))
-    np.savez_compressed(
-        staged / "samples.npz",
+    arrays = dict(
         boards=np.frombuffer(b"".join(positions), dtype=np.uint8),
         offsets=np.array(offsets, dtype=np.int32),
         actions=np.concatenate(rows) if rows else np.empty(0, dtype=np.uint16),
@@ -161,6 +151,9 @@ def save_wave(directory, games, generation, wave):
               for outcome in (Result.BLACK_WIN, Result.WHITE_WIN, Result.DRAW)}
     counts["positions"] = len(positions)
     counts["game_ids"] = [game.game_id for game in games]
-    (staged / "stats.json").write_text(json.dumps(counts, indent=2), encoding="utf-8")
-    staged.replace(directory)
+    records = (
+        dict(game.game_record(), format=2, generation=generation, wave=wave, game=game.game_id)
+        for game in games
+    )
+    write_wave_archive(path, records, arrays, counts)
     return counts
