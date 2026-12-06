@@ -13,7 +13,8 @@ from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
 from pichess_training_config import (
-    CONFIG, FIELDS, PROJECT, parse_board_sizes, parse_board_size_weights, read_settings, save_settings, validate_settings,
+    CONFIG, FIELDS, PROJECT, SELFPLAY_BACKENDS, parse_board_sizes, parse_board_size_weights,
+    read_settings, save_settings, validate_settings,
 )
 
 
@@ -46,7 +47,8 @@ GROUPS = {
         ("num_heads", "注意力头数"),
         ("n_streams", "残差流数"),
     ),
-    "运行与 TensorRT": (
+    "运行与推理": (
+        ("selfplay_backend", "自对弈推理后端"),
         ("rounds", "训练代数（0 持续）"),
         ("max_batch", "TensorRT 最大批量"),
         ("opt_batch", "优化批量（0 自动）"),
@@ -183,7 +185,12 @@ class TrainingGUI:
             tabs.add(page, text=title)
             for row, (key, label) in enumerate(fields):
                 ttk.Label(page, text=label).grid(row=row, column=0, sticky="w", pady=3, padx=(0, 10))
-                ttk.Entry(page, textvariable=self.entries[key], width=15).grid(row=row, column=1, sticky="ew", pady=3)
+                if key == "selfplay_backend":
+                    field = ttk.Combobox(page, textvariable=self.entries[key], values=SELFPLAY_BACKENDS,
+                                         state="readonly", width=15)
+                else:
+                    field = ttk.Entry(page, textvariable=self.entries[key], width=15)
+                field.grid(row=row, column=1, sticky="ew", pady=3)
             if title == "模型尺寸":
                 ttk.Label(page, text="0 表示沿用最近一代。修改结构后可用「仅训练一代」重训。",
                           wraplength=260, justify="left").grid(row=len(fields), columnspan=2, sticky="w", pady=(10, 0))

@@ -1,25 +1,23 @@
-"""Run and resume TensorRT self-play, training, and engine publication."""
+"""Run and resume self-play, training, and checkpoint publication."""
 
 import argparse
 from contextlib import contextmanager
 from hashlib import sha256
-from importlib.util import find_spec
-from itertools import count, islice
+from itertools import count
 import json
 from pathlib import Path
 import sys
 from time import monotonic
 
-import numpy as np
 import torch
 
-from pichess_model import PiChessNet, latest_generation, load_checkpoint, save_checkpoint
-from pichess_onnx import export_checkpoint
+from pichess_model import PiChessNet, TorchBackend, latest_generation, load_checkpoint, save_checkpoint
 from pichess_replay import read_wave_stats, reuse_wave_archive, wave_files
-from pichess_selfplay import save_wave, selfplay_games
+from pichess_selfplay import save_wave, selfplay_games, selfplay_groups
 from pichess_train import train
 from pichess_training_config import (
-    CONFIG, MODEL_DEFAULTS, parse_board_sizes, parse_board_size_weights, read_settings, size_batch_limit, validate_settings,
+    CONFIG, MODEL_DEFAULTS, SELFPLAY_BACKENDS, parse_board_sizes, parse_board_size_weights,
+    read_settings, size_batch_limit, validate_settings,
 )
 
 
@@ -98,15 +96,11 @@ def prepare_engine(generation, board_size, options):
     return path
 
 
-def prepare_exports(stage, options, stop, *, tensorrt):
-    for size in options.board_sizes:
-        stop.check()
-        if tensorrt:
+def prepare_exports(stage, options, stop):
+    if options.selfplay_backend == "tensorrt":
+        for size in options.board_sizes:
+            stop.check()
             prepare_engine(stage, size, options)
-        else:
-            onnx = stage / f"size-{size}" / "model.onnx"
-            if not onnx.is_file():
-                export_checkpoint(stage / "model.pt", onnx, board_size=size)
 
 
 def selected_architecture(options, previous=MODEL_DEFAULTS):
@@ -134,7 +128,8 @@ def run_generation(previous, options, stop):
     stage = options.run_dir / f".stage-{number:06d}"
     stage.mkdir(exist_ok=True)
     settings = {key: value for key, value in vars(options).items()
-                if key not in ("run_dir", "rounds", "show_config", "stop_file", "train_only", "stream_loss")
+                if key not in ("run_dir", "rounds", "show_config", "stop_file", "train_only", "stream_loss",
+                               "selfplay_backend")
                 and key not in MODEL_DEFAULTS}
     if not options.board_size_weights:
         # Keep the saved settings format compatible with existing uniform-sampling runs.
@@ -146,7 +141,8 @@ def run_generation(previous, options, stop):
     else:
         write_json(settings_path, settings)
 
-    print(f"第 {number} 代，使用 {previous.name} 的 TensorRT 引擎", flush=True)
+    backend = "PyTorch CUDA FP16" if options.selfplay_backend == "torch" else "TensorRT"
+    print(f"第 {number} 代，使用 {previous.name} · {backend} 自对弈", flush=True)
     totals, inference = collect_selfplay(previous, stage, number, options, stop)
     stop.check()
     if not totals["positions"]:
@@ -154,7 +150,7 @@ def run_generation(previous, options, stop):
 
     train_checkpoint(previous, stage, number, options, stop, {"selfplay": totals, "inference": inference})
     stop.check()
-    prepare_exports(stage, options, stop, tensorrt=True)
+    prepare_exports(stage, options, stop)
     stop.check()
     return publish_generation(stage, number, options.run_dir)
 
@@ -220,7 +216,7 @@ def run_training_only(previous, options, stop):
         train_checkpoint(previous, stage, number, options, stop, source, model)
     del model
     stop.check()
-    prepare_exports(stage, options, stop, tensorrt=torch.cuda.is_available() and find_spec("tensorrt") is not None)
+    prepare_exports(stage, options, stop)
     stop.check()
     return publish_generation(stage, number, options.run_dir)
 
@@ -246,8 +242,6 @@ def replay_window(stage, run_dir, size, number):
 
 
 def collect_selfplay(previous, stage, number, options, stop):
-    from pichess_trt import TensorRTBackend
-
     totals = dict(black_win=0, white_win=0, draw=0, positions=0)
     saved = set()
     wave = 0
@@ -286,62 +280,58 @@ def collect_selfplay(previous, stage, number, options, stop):
     seed = (options.seed + number * 100_003) % 2**32
     available_ids = range(1, options.games + 1) if options.games else count(1)
     ids = (game for game in available_ids if game not in saved)
-    weights = options.board_size_weights
-    total_weight = sum(weights)
-    probabilities = [weight / total_weight for weight in weights] if weights else None
+    torch_backend = None
+    if options.selfplay_backend == "torch":
+        torch_backend = TorchBackend(previous / "model.pt", cuda_dtype=torch.float16)
+    else:
+        from pichess_trt import TensorRTBackend
 
-    while not stop() and not reached_target():
-        groups = {}
-        for game_id in islice(ids, options.parallel):
-            # Independent from move sampling and stable when resuming a partially saved generation.
-            rng = np.random.default_rng(np.random.SeedSequence([seed, game_id, 1]))
-            if probabilities is None:
-                index = rng.integers(len(options.board_sizes))
-            else:
-                index = rng.choice(len(options.board_sizes), p=probabilities)
-            size = options.board_sizes[index]
-            groups.setdefault(size, []).append(game_id)
-        if not groups:
+    for size, group, capacity in selfplay_groups(
+        ids, options.board_sizes, options.board_size_weights, options.parallel, seed,
+    ):
+        if stop() or reached_target():
             break
-        for size, group in groups.items():
-            if stop() or reached_target():
-                break
+        if torch_backend is None:
             plan = prepare_engine(previous, size, options)
             if stop():
                 break
             backend = TensorRTBackend(plan, board_size=size)
-            capacity = min(len(group), size_batch_limit(options.parallel, size), backend.max_batch)
-            remaining = options.positions - totals["positions"] if options.positions else 0
-            group_stats = {}
-            batch = []
-            print(f"  {size}×{size} 自对弈，{len(group)} 局待开，并行 {capacity}", flush=True)
-            for game in selfplay_games(
-                backend, group, size, capacity, options.shallow, options.deep, seed, group_stats,
-                options.opening_moves, remaining, options.deep_probability, stop,
-            ):
-                batch.append(game)
-                if len(batch) == min(128, capacity):
-                    save(batch)
-                    batch = []
-            if batch:
+            capacity = min(capacity, backend.max_batch)
+        else:
+            backend = torch_backend
+        remaining = options.positions - totals["positions"] if options.positions else 0
+        group_stats = {}
+        batch = []
+        print(f"  {size}×{size} 自对弈，{len(group)} 局待开，并行 {capacity}", flush=True)
+        for game in selfplay_games(
+            backend, group, size, capacity, options.shallow, options.deep, seed, group_stats,
+            options.opening_moves, remaining, options.deep_probability, stop,
+        ):
+            batch.append(game)
+            if len(batch) == min(128, capacity):
                 save(batch)
-            del backend
-            size_stats = inference.setdefault(str(size), {"peak_batch": 0})
-            size_stats["peak_batch"] = max(size_stats["peak_batch"], group_stats["peak_batch"])
-            for key in ("batches", "positions", "refills", "finished_games", "completed_positions"):
-                size_stats[key] = size_stats.get(key, 0) + group_stats[key]
-            write_json(inference_path, inference)
+                batch = []
+        if batch:
+            save(batch)
+        del backend
+        size_stats = inference.setdefault(str(size), {"peak_batch": 0})
+        size_stats["peak_batch"] = max(size_stats["peak_batch"], group_stats["peak_batch"])
+        for key in ("batches", "positions", "refills", "finished_games", "completed_positions"):
+            size_stats[key] = size_stats.get(key, 0) + group_stats[key]
+        write_json(inference_path, inference)
     return totals, inference
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="可变棋盘 π 子棋 TensorRT 自对弈训练")
+    parser = argparse.ArgumentParser(description="可变棋盘 π 子棋自对弈训练")
     parser.add_argument("--config", type=Path, default=CONFIG, help="训练参数 TOML")
     parser.add_argument("--show-config", action="store_true", help="打印生效的参数")
     parser.add_argument("--train-only", action="store_true", help="仅训练一代（跳过自对弈），发布为最新一代")
     parser.add_argument("--stream-loss", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--stop-file", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--run-dir", type=Path, help="模型、棋谱和训练指标目录")
+    parser.add_argument("--selfplay-backend", choices=SELFPLAY_BACKENDS,
+                        help="自对弈使用 PyTorch CUDA（torch）或 TensorRT（tensorrt）")
     parser.add_argument("--board-sizes", type=parse_board_sizes, help="可选棋盘边长，逗号分隔")
     parser.add_argument("--board-size-weights", type=parse_board_size_weights,
                         help="按边长顺序设置相对采样权重，逗号分隔")
@@ -394,8 +384,8 @@ def main():
                           if key not in ("show_config", "stop_file", "stream_loss")},
                          ensure_ascii=False, indent=2, default=str))
         return
-    if not options.train_only and not torch.cuda.is_available():
-        raise RuntimeError("自对弈和引擎编译需要支持 CUDA 的 NVIDIA GPU")
+    if (not options.train_only or options.selfplay_backend == "tensorrt") and not torch.cuda.is_available():
+        raise RuntimeError("CUDA 自对弈和 TensorRT 引擎编译需要支持 CUDA 的 NVIDIA GPU")
     torch.set_num_threads(min(torch.get_num_threads(), 4))
     stop = StopSignal(options.stop_file)
     try:
