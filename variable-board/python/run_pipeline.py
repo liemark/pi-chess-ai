@@ -19,7 +19,7 @@ from pichess_onnx import export_checkpoint
 from pichess_selfplay import save_wave, selfplay_games
 from pichess_train import train
 from pichess_training_config import (
-    CONFIG, MODEL_DEFAULTS, parse_board_sizes, read_settings, size_batch_limit, validate_settings,
+    CONFIG, MODEL_DEFAULTS, parse_board_sizes, parse_board_size_weights, read_settings, size_batch_limit, validate_settings,
 )
 
 
@@ -136,6 +136,9 @@ def run_generation(previous, options, stop):
     settings = {key: value for key, value in vars(options).items()
                 if key not in ("run_dir", "rounds", "show_config", "stop_file", "train_only", "stream_loss")
                 and key not in MODEL_DEFAULTS}
+    if not options.board_size_weights:
+        # Keep the saved settings format compatible with existing uniform-sampling runs.
+        del settings["board_size_weights"]
     settings_path = stage / "settings.json"
     if settings_path.exists():
         if json.loads(settings_path.read_text(encoding="utf-8")) != settings:
@@ -291,13 +294,20 @@ def collect_selfplay(previous, stage, number, options, stop):
     seed = (options.seed + number * 100_003) % 2**32
     available_ids = range(1, options.games + 1) if options.games else count(1)
     ids = (game for game in available_ids if game not in saved)
+    weights = options.board_size_weights
+    total_weight = sum(weights)
+    probabilities = [weight / total_weight for weight in weights] if weights else None
 
     while not stop() and not reached_target():
         groups = {}
         for game_id in islice(ids, options.parallel):
             # Independent from move sampling and stable when resuming a partially saved generation.
             rng = np.random.default_rng(np.random.SeedSequence([seed, game_id, 1]))
-            size = options.board_sizes[int(rng.integers(len(options.board_sizes)))]
+            if probabilities is None:
+                index = rng.integers(len(options.board_sizes))
+            else:
+                index = rng.choice(len(options.board_sizes), p=probabilities)
+            size = options.board_sizes[index]
             groups.setdefault(size, []).append(game_id)
         if not groups:
             break
@@ -341,6 +351,8 @@ def parse_args():
     parser.add_argument("--stop-file", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--run-dir", type=Path, help="模型、棋谱和训练指标目录")
     parser.add_argument("--board-sizes", type=parse_board_sizes, help="可选棋盘边长，逗号分隔")
+    parser.add_argument("--board-size-weights", type=parse_board_size_weights,
+                        help="按边长顺序设置相对采样权重，逗号分隔")
     parser.add_argument("--rounds", type=int, help="本次运行代数，0 表示持续运行")
     parser.add_argument("--positions", type=int, help="每代深搜局面目标，0 表示关闭")
     parser.add_argument("--replay-positions", type=int, help="滑窗最新局面数")
@@ -366,6 +378,8 @@ def parse_args():
     options = parser.parse_args()
     try:
         settings = read_settings(options.config)
+        if options.board_sizes is not None and options.board_size_weights is None:
+            settings["board_size_weights"] = []
         for key in settings:
             override = getattr(options, key)
             if override is not None:
