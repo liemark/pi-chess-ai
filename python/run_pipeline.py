@@ -9,7 +9,6 @@ from importlib.util import find_spec
 from itertools import count
 import json
 from pathlib import Path
-from shutil import copytree
 import sys
 from time import monotonic
 
@@ -17,6 +16,7 @@ import torch
 
 from pichess_model import PiChessNet, latest_generation, load_checkpoint, save_checkpoint
 from pichess_onnx import export_checkpoint
+from pichess_replay import read_wave_stats, reuse_wave_archive, wave_files
 from pichess_selfplay import save_wave, selfplay_games
 from pichess_train import train
 from pichess_training_config import CONFIG, MODEL_DEFAULTS, read_settings, validate_settings
@@ -179,15 +179,11 @@ def run_training_only(previous, options, stop):
     print(f"第 {number} 代，仅训练一代（跳过自对弈），来源 {previous.name}", flush=True)
     if not (stage / "model.pt").exists():
         paused = options.run_dir / f".stage-{number:06d}"
-        for stats in sorted(paused.glob("wave-*/stats.json")):
+        for wave in wave_files(paused):
             stop.check()
-            wave = stats.parent
             destination = stage / wave.name
-            if not wave.name[5:].isdigit() or not (wave / "samples.npz").is_file() or destination.exists():
-                continue
-            temporary = stage / ("." + wave.name + ".tmp")
-            copytree(wave, temporary, dirs_exist_ok=True)
-            temporary.rename(destination)
+            if not destination.exists():
+                reuse_wave_archive(wave, destination)
         if architecture != model.architecture:
             torch.manual_seed(options.seed + number)
             model = PiChessNet(**architecture)
@@ -209,13 +205,11 @@ def replay_window(stage, run_dir, size, number):
     contributions = {}
     remaining = size
     for generation in generations:
-        for stats in sorted(generation.glob("wave-*/stats.json"), reverse=True):
-            if not stats.parent.name[5:].isdigit():
-                continue
-            positions = json.loads(stats.read_text(encoding="utf-8"))["positions"]
+        for wave in wave_files(generation, newest_first=True):
+            positions = read_wave_stats(wave)["positions"]
             take = min(positions, remaining)
             if take:
-                shards.append((stats.with_name("samples.npz"), positions - take))
+                shards.append((wave, positions - take))
                 key = f"gen-{number:06d}" if generation == stage else generation.name
                 contributions[key] = contributions.get(key, 0) + take
                 remaining -= take
@@ -246,11 +240,7 @@ def collect_selfplay(previous, stage, number, options, stop):
     wave = 0
 
     def account(stats, index):
-        ids = stats.get("game_ids")
-        if ids is None:
-            start = (index - 1) * options.parallel + 1
-            games = stats["black_win"] + stats["white_win"] + stats["draw"]
-            ids = range(start, start + games)
+        ids = stats["game_ids"]
         if any(game in saved or game < 1 or (options.games and game > options.games) for game in ids) or len(set(ids)) != len(ids):
             raise RuntimeError(f"第 {index} 批棋谱存在重复或超预算的对局编号")
         saved.update(ids)
@@ -259,12 +249,9 @@ def collect_selfplay(previous, stage, number, options, stop):
         limit = f"/{options.positions}" if options.positions else ""
         print(f"  棋谱已保存 {len(saved)} 局，累计深搜局面 {totals['positions']}{limit}", flush=True)
 
-    for folder in sorted(stage.glob("wave-*/stats.json")):
-        if not folder.parent.name[5:].isdigit():
-            continue
-        index = int(folder.parent.name[5:])
-        wave = max(index, wave)
-        account(json.loads(folder.read_text(encoding="utf-8")), index)
+    for path in wave_files(stage):
+        wave = int(path.stem[5:])
+        account(read_wave_stats(path), wave)
     inference_path = stage / "inference.json"
     if ((options.positions and totals["positions"] >= options.positions) or
             (options.games and len(saved) >= options.games)):
@@ -283,8 +270,8 @@ def collect_selfplay(previous, stage, number, options, stop):
         def flush(batch):
             nonlocal wave
             wave += 1
-            folder = stage / f"wave-{wave:05d}"
-            pending.append((writer.submit(save_wave, folder, batch, number, wave), wave))
+            path = stage / f"wave-{wave:05d}.zip"
+            pending.append((writer.submit(save_wave, path, batch, number, wave), wave))
             if len(pending) > 2:
                 future, index = pending.popleft()
                 account(future.result(), index)

@@ -7,7 +7,6 @@ from importlib.util import find_spec
 from itertools import count, islice
 import json
 from pathlib import Path
-from shutil import copytree
 import sys
 from time import monotonic
 
@@ -16,6 +15,7 @@ import torch
 
 from pichess_model import PiChessNet, latest_generation, load_checkpoint, save_checkpoint
 from pichess_onnx import export_checkpoint
+from pichess_replay import read_wave_stats, reuse_wave_archive, wave_files
 from pichess_selfplay import save_wave, selfplay_games
 from pichess_train import train
 from pichess_training_config import (
@@ -208,15 +208,11 @@ def run_training_only(previous, options, stop):
     print(f"第 {number} 代，仅训练一代（跳过自对弈），来源 {previous.name}", flush=True)
     if not (stage / "model.pt").exists():
         paused = options.run_dir / f".stage-{number:06d}"
-        for stats in sorted(paused.glob("wave-*/stats.json")):
+        for wave in wave_files(paused):
             stop.check()
-            wave = stats.parent
             destination = stage / wave.name
-            if not wave.name[5:].isdigit() or not (wave / "samples.npz").is_file() or destination.exists():
-                continue
-            temporary = stage / ("." + wave.name + ".tmp")
-            copytree(wave, temporary, dirs_exist_ok=True)
-            temporary.rename(destination)
+            if not destination.exists():
+                reuse_wave_archive(wave, destination)
         if architecture != model.architecture:
             torch.manual_seed(options.seed + number)
             model = PiChessNet(**architecture)
@@ -236,13 +232,11 @@ def replay_window(stage, run_dir, size, number):
     contributions = {}
     remaining = size
     for generation in generations:
-        for stats in sorted(generation.glob("wave-*/stats.json"), reverse=True):
-            if not stats.parent.name[5:].isdigit():
-                continue
-            positions = json.loads(stats.read_text(encoding="utf-8"))["positions"]
+        for wave in wave_files(generation, newest_first=True):
+            positions = read_wave_stats(wave)["positions"]
             take = min(positions, remaining)
             if take:
-                shards.append((stats.with_name("samples.npz"), positions - take))
+                shards.append((wave, positions - take))
                 key = f"gen-{number:06d}" if generation == stage else generation.name
                 contributions[key] = contributions.get(key, 0) + take
                 remaining -= take
@@ -274,18 +268,16 @@ def collect_selfplay(previous, stage, number, options, stop):
     def save(batch):
         nonlocal wave
         wave += 1
-        folder = stage / f"wave-{wave:05d}"
-        account(save_wave(folder, batch, number, wave), wave)
+        path = stage / f"wave-{wave:05d}.zip"
+        account(save_wave(path, batch, number, wave), wave)
 
     def reached_target():
         return ((options.positions and totals["positions"] >= options.positions)
                 or (options.games and len(saved) >= options.games))
 
-    for path in sorted(stage.glob("wave-*/stats.json")):
-        if path.parent.name[5:].isdigit():
-            index = int(path.parent.name[5:])
-            wave = max(index, wave)
-            account(json.loads(path.read_text(encoding="utf-8")), index)
+    for path in wave_files(stage):
+        wave = int(path.stem[5:])
+        account(read_wave_stats(path), wave)
     inference_path = stage / "inference.json"
     inference = json.loads(inference_path.read_text(encoding="utf-8")) if inference_path.exists() else {}
     if reached_target():
