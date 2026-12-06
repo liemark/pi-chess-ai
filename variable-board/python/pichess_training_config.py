@@ -10,9 +10,10 @@ from pichess_game import DEFAULT_BOARD_SIZE, validate_board_size
 
 PROJECT = Path(__file__).resolve().parents[1]
 CONFIG = PROJECT / "training.toml"
+SELFPLAY_BACKENDS = ("torch", "tensorrt")
 MODEL_DEFAULTS = {"num_layers": 4, "num_filters": 128, "num_heads": 4, "n_streams": 2}
 FIELDS = {
-    "run_dir": str, "board_sizes": list, "board_size_weights": list,
+    "run_dir": str, "selfplay_backend": str, "board_sizes": list, "board_size_weights": list,
     "rounds": int, "positions": int, "replay_positions": int, "games": int,
     "parallel": int, "shallow": int, "deep": int, "deep_probability": float, "opening_moves": int,
     "epochs": int, "batch_size": int, "lr": float, "weight_decay": float, "policy_weight": float,
@@ -37,7 +38,7 @@ def parse_board_size_weights(text):
 
 def read_settings(path=CONFIG):
     path = Path(path).resolve()
-    settings = {"board_size_weights": [], **dict.fromkeys(MODEL_DEFAULTS, 0),
+    settings = {"selfplay_backend": "torch", "board_size_weights": [], **dict.fromkeys(MODEL_DEFAULTS, 0),
                 **tomllib.loads(CONFIG.read_text(encoding="utf-8"))}
     if path != CONFIG:
         overrides = tomllib.loads(path.read_text(encoding="utf-8"))
@@ -79,8 +80,13 @@ def validate_settings(settings, *, train_only=False):
         raise ValueError("训练代数和预算必须为非负数，滑窗必须大于零。")
     if not train_only and not (settings["games"] or settings["positions"]):
         raise ValueError("自对弈需要启用局数或局面预算。")
-    if not (1 <= settings["parallel"] <= settings["max_batch"]
-            and 0 <= settings["opt_batch"] <= settings["max_batch"]):
+    backend = settings["selfplay_backend"]
+    if backend not in SELFPLAY_BACKENDS:
+        raise ValueError("自对弈后端须为 torch 或 tensorrt。")
+    if settings["parallel"] < 1:
+        raise ValueError("并行槽位须为正整数。")
+    if backend == "tensorrt" and not (settings["parallel"] <= settings["max_batch"]
+                                      and 0 <= settings["opt_batch"] <= settings["max_batch"]):
         raise ValueError("并行槽位和 TensorRT 优化批量必须在最大批量范围内。")
     if not (1 <= settings["shallow"] <= settings["deep"] and 0 < settings["deep_probability"] <= 1
             and settings["opening_moves"] >= 0):

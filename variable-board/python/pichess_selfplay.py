@@ -1,4 +1,6 @@
+from collections import deque
 from dataclasses import dataclass, field
+from itertools import islice
 from time import monotonic
 
 import numpy as np
@@ -6,6 +8,7 @@ import numpy as np
 from pichess_game import Board, Result, coordinate, decode_action
 from pichess_replay import write_wave_archive
 from pichess_search import SearchBatch
+from pichess_training_config import size_batch_limit
 
 
 @dataclass
@@ -37,6 +40,41 @@ class Game:
             ),
             "stock": {"black": list(self.board.stock[0]), "white": list(self.board.stock[1])},
         }
+
+
+def selfplay_groups(game_ids, board_sizes, weights, parallel, seed):
+    """Group deterministically assigned games using a bounded window of pending IDs."""
+    ids = iter(game_ids)
+    lookahead = parallel * len(board_sizes)
+    limits = {size: size_batch_limit(parallel, size) for size in board_sizes}
+    total = sum(weights)
+    probabilities = [weight / total for weight in weights] if weights else None
+    queues = {}
+    buffered = 0
+
+    while True:
+        for game_id in islice(ids, lookahead - buffered):
+            rng = np.random.default_rng(np.random.SeedSequence([seed, game_id, 1]))
+            if probabilities is None:
+                index = rng.integers(len(board_sizes))
+            else:
+                index = rng.choice(len(board_sizes), p=probabilities)
+            size = board_sizes[index]
+            queues.setdefault(size, deque()).append(game_id)
+            buffered += 1
+        if not queues:
+            return
+
+        # Serve the oldest queued game, with a small reserve to refill freed slots.
+        size = min(queues, key=lambda size: queues[size][0])
+        queue = queues[size]
+        limit = limits[size]
+        count = min(len(queue), limit + limit // 4)
+        group = [queue.popleft() for _ in range(count)]
+        buffered -= count
+        if not queue:
+            del queues[size]
+        yield size, group, min(limit, count)
 
 
 def selfplay_games(backend, game_ids, board_size, parallel, shallow, deep, seed, inference,

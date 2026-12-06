@@ -278,11 +278,13 @@ def latest_generation(run_dir=RUN_DIR, trained_only=False):
 
 
 class TorchBackend:
-    def __init__(self, model_path=None):
+    def __init__(self, model_path=None, *, cuda_dtype=torch.float32):
         torch.set_num_threads(min(torch.get_num_threads(), 4))
         self.device = torch.device("cuda" if model_path is not None and torch.cuda.is_available() else "cpu")
+        self.dtype = cuda_dtype if self.device.type == "cuda" else torch.float32
         self.network = PiChessNet().eval() if model_path is None else load_checkpoint(model_path, self.device)
+        self.network.to(dtype=self.dtype)
 
     @torch.inference_mode()
     def __call__(self, inputs):
-        return self.network(inputs.to(self.device))
+        return self.network(inputs.to(device=self.device, dtype=self.dtype))
