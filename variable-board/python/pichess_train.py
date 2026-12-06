@@ -57,7 +57,7 @@ def training_batches(path, batch_size, random, first_row=0):
     squares = board_size**2
     action_count = len(Action) * squares
     symmetries = symmetry_maps(board_size)
-    batch_size = size_batch_limit(batch_size, board_size)
+    batch_size = size_batch_limit(batch_size, board_size, training=True)
     order = random.permutation(len(values) - first_row) + first_row
     for start in range(0, len(order), batch_size):
         rows = order[start:start + batch_size]
@@ -101,28 +101,41 @@ def train(model, shards, options, seed, check_stop, report=None):
             raise RuntimeError("出现非有限损失")
         return dict(zip(("loss", "policy", "softpolicy", "value"), values), samples=samples)
 
+    def update(count):
+        # Give each position equal weight, including the final partial update.
+        correction = options.batch_size / count
+        for parameter in model.parameters():
+            if parameter.grad is not None:
+                parameter.grad.mul_(correction)
+        for optimizer in optimizers:
+            scaler.step(optimizer)
+            optimizer.zero_grad(set_to_none=True)
+        scaler.update()
+
     for epoch in range(options.epochs):
         totals = torch.zeros(4, device=device)
         samples = 0
+        pending = 0
         for index in random.permutation(len(shards)):
             shard, first_row = shards[index]
             for states, target_policy, target_value in training_batches(shard, options.batch_size, random, first_row):
                 check_stop()
                 states, target_policy, target_value = (x.to(device) for x in (states, target_policy, target_value))
-                soft_target = (target_policy + 1e-8).pow(1 / options.soft_policy_temperature)
+                relative = target_policy / target_policy.amax(dim=1, keepdim=True)
+                soft_target = relative.pow(1 / options.soft_policy_temperature)
                 soft_target /= soft_target.sum(dim=1, keepdim=True)
-                for optimizer in optimizers:
-                    optimizer.zero_grad(set_to_none=True)
                 with torch.autocast(device.type, enabled=device.type == "cuda"):
                     policy, softpolicy, value = model(states)
                     p_loss = F.cross_entropy(policy, target_policy)
                     s_loss = F.cross_entropy(softpolicy, soft_target)
                     v_loss = F.mse_loss(value, target_value)
                     loss = options.policy_weight * p_loss + options.soft_policy_weight * s_loss + options.value_weight * v_loss
-                scaler.scale(loss).backward()
-                for optimizer in optimizers:
-                    scaler.step(optimizer)
-                scaler.update()
+                count = len(states)
+                scaler.scale(loss * (count / options.batch_size)).backward()
+                pending += count
+                if pending >= options.batch_size:
+                    update(pending)
+                    pending = 0
                 totals += torch.stack((loss.detach(), p_loss.detach(), s_loss.detach(), v_loss.detach())) * len(states)
                 samples += len(states)
                 step += 1
@@ -130,6 +143,8 @@ def train(model, shards, options, seed, check_stop, report=None):
                 if report is not None and now - last_report >= 0.8:
                     report(epoch + 1, step, measure(totals, samples))
                     last_report = now
+        if pending:
+            update(pending)
         stats = measure(totals, samples)
         metrics.append(stats)
         if report is not None:

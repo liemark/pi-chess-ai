@@ -3,7 +3,6 @@
 import argparse
 from contextlib import contextmanager
 from hashlib import sha256
-from itertools import count
 import json
 from pathlib import Path
 import sys
@@ -11,13 +10,13 @@ from time import monotonic
 
 import torch
 
-from pichess_model import PiChessNet, TorchBackend, latest_generation, load_checkpoint, save_checkpoint
+from pichess_model import PiChessNet, SelfplayTorchBackend, latest_generation, load_checkpoint, save_checkpoint
 from pichess_replay import read_wave_stats, reuse_wave_archive, wave_files
-from pichess_selfplay import save_wave, selfplay_games, selfplay_groups
+from pichess_selfplay import SizeHistory, position_groups, save_wave, selfplay_games, selfplay_groups
 from pichess_train import train
 from pichess_training_config import (
     CONFIG, MODEL_DEFAULTS, SELFPLAY_BACKENDS, parse_board_sizes, parse_board_size_weights,
-    read_settings, size_batch_limit, validate_settings,
+    position_goal, read_settings, size_batch_limit, validate_settings,
 )
 
 
@@ -96,13 +95,6 @@ def prepare_engine(generation, board_size, options):
     return path
 
 
-def prepare_exports(stage, options, stop):
-    if options.selfplay_backend == "tensorrt":
-        for size in options.board_sizes:
-            stop.check()
-            prepare_engine(stage, size, options)
-
-
 def selected_architecture(options, previous=MODEL_DEFAULTS):
     return {key: getattr(options, key) or value for key, value in previous.items()}
 
@@ -136,9 +128,13 @@ def run_generation(previous, options, stop):
         del settings["board_size_weights"]
     settings_path = stage / "settings.json"
     if settings_path.exists():
-        if json.loads(settings_path.read_text(encoding="utf-8")) != settings:
+        saved_settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        # A position target only decides when to publish the completed games.
+        if {**saved_settings, "positions": settings["positions"]} != settings:
             raise RuntimeError(f"{stage.name} 尚未完成，请用原参数继续。参数见 {settings_path}")
     else:
+        saved_settings = None
+    if saved_settings != settings:
         write_json(settings_path, settings)
 
     backend = "PyTorch CUDA FP16" if options.selfplay_backend == "torch" else "TensorRT"
@@ -149,8 +145,6 @@ def run_generation(previous, options, stop):
         raise RuntimeError("本代没有深搜样本，无法训练")
 
     train_checkpoint(previous, stage, number, options, stop, {"selfplay": totals, "inference": inference})
-    stop.check()
-    prepare_exports(stage, options, stop)
     stop.check()
     return publish_generation(stage, number, options.run_dir)
 
@@ -171,6 +165,7 @@ def train_checkpoint(previous, stage, number, options, stop, metadata, model=Non
     print(f"  训练窗口 {replay['positions']} 个局面，来自 {len(replay['generations'])} 代", flush=True)
     if model is None:
         model = load_checkpoint(previous / "model.pt")
+    model.local_attention = True
     architecture = model.architecture
     with (stage / "loss.jsonl").open("w", encoding="utf-8") as log:
         def report(epoch, step, stats):
@@ -216,8 +211,6 @@ def run_training_only(previous, options, stop):
         train_checkpoint(previous, stage, number, options, stop, source, model)
     del model
     stop.check()
-    prepare_exports(stage, options, stop)
-    stop.check()
     return publish_generation(stage, number, options.run_dir)
 
 
@@ -245,6 +238,8 @@ def collect_selfplay(previous, stage, number, options, stop):
     totals = dict(black_win=0, white_win=0, draw=0, positions=0)
     saved = set()
     wave = 0
+    goal = position_goal(options.positions, options.games, options.parallel, options.board_sizes)
+    history = {size: SizeHistory() for size in options.board_sizes}
 
     def account(stats, index):
         ids = stats["game_ids"]
@@ -254,19 +249,22 @@ def collect_selfplay(previous, stage, number, options, stop):
         saved.update(ids)
         for key in totals:
             totals[key] += stats[key]
-        limit = f"/{options.positions}" if options.positions else ""
+        limit = f"/{goal}" if goal else ""
         size = stats["board_size"]
+        history[size].add(stats)
         print(f"  {size}×{size} 棋谱已保存，累计 {len(saved)} 局、"
               f"{totals['positions']}{limit} 个深搜局面", flush=True)
 
     def save(batch):
-        nonlocal wave
+        nonlocal wave, wave_start
         wave += 1
         path = stage / f"wave-{wave:05d}.zip"
-        account(save_wave(path, batch, number, wave), wave)
+        elapsed = monotonic() - wave_start
+        account(save_wave(path, batch, number, wave, selfplay_seconds=elapsed), wave)
+        wave_start = monotonic()
 
     def reached_target():
-        return ((options.positions and totals["positions"] >= options.positions)
+        return ((goal and totals["positions"] >= goal)
                 or (options.games and len(saved) >= options.games))
 
     for path in wave_files(stage):
@@ -278,17 +276,31 @@ def collect_selfplay(previous, stage, number, options, stop):
         return totals, inference
 
     seed = (options.seed + number * 100_003) % 2**32
-    available_ids = range(1, options.games + 1) if options.games else count(1)
-    ids = (game for game in available_ids if game not in saved)
+    if options.games:
+        ids = (i for i in range(1, options.games + 1) if i not in saved)
+        groups = selfplay_groups(ids, options.board_sizes, options.board_size_weights, options.parallel, seed)
+    else:
+        remaining_history = max(0, options.replay_positions - totals["positions"])
+        for generation in sorted(options.run_dir.glob("gen-*"), reverse=True):
+            if remaining_history == 0:
+                break
+            for path in wave_files(generation, newest_first=True):
+                stats = read_wave_stats(path)
+                take = min(remaining_history, stats["positions"])
+                if stats["board_size"] in history:
+                    history[stats["board_size"]].add(stats, take)
+                remaining_history -= take
+                if remaining_history == 0:
+                    break
+        groups = position_groups(options.board_sizes, options.board_size_weights, options.parallel,
+                                 seed, saved, history, options.replay_positions, goal)
     torch_backend = None
     if options.selfplay_backend == "torch":
-        torch_backend = TorchBackend(previous / "model.pt", cuda_dtype=torch.float16)
+        torch_backend = SelfplayTorchBackend(previous / "model.pt")
     else:
         from pichess_trt import TensorRTBackend
 
-    for size, group, capacity in selfplay_groups(
-        ids, options.board_sizes, options.board_size_weights, options.parallel, seed,
-    ):
+    for size, group, capacity in groups:
         if stop() or reached_target():
             break
         if torch_backend is None:
@@ -299,10 +311,16 @@ def collect_selfplay(previous, stage, number, options, stop):
             capacity = min(capacity, backend.max_batch)
         else:
             backend = torch_backend
-        remaining = options.positions - totals["positions"] if options.positions else 0
+        remaining = goal - totals["positions"] if goal else 0
+        if remaining and not options.games:
+            # Even a one-position diagnostic run should only open one game.
+            group = group[:remaining]
+            capacity = min(capacity, len(group))
         group_stats = {}
         batch = []
         print(f"  {size}×{size} 自对弈，{len(group)} 局待开，并行 {capacity}", flush=True)
+        wave_start = monotonic()
+        group_start = wave_start
         for game in selfplay_games(
             backend, group, size, capacity, options.shallow, options.deep, seed, group_stats,
             options.opening_moves, remaining, options.deep_probability, stop,
@@ -313,6 +331,13 @@ def collect_selfplay(previous, stage, number, options, stop):
                 batch = []
         if batch:
             save(batch)
+        elapsed = monotonic() - group_start
+        games = group_stats["finished_games"]
+        if games and elapsed:
+            samples = group_stats["completed_positions"]
+            average = group_stats["positions"] / max(1, group_stats["batches"])
+            print(f"  {size}×{size} 本组 {games} 局，每局 {samples / games:.1f} 个深搜局面，"
+                  f"每分钟 {60 * samples / elapsed:.0f} 个，平均推理批量 {average:.1f}", flush=True)
         del backend
         size_stats = inference.setdefault(str(size), {"peak_batch": 0})
         size_stats["peak_batch"] = max(size_stats["peak_batch"], group_stats["peak_batch"])
@@ -336,7 +361,7 @@ def parse_args():
     parser.add_argument("--board-size-weights", type=parse_board_size_weights,
                         help="按边长顺序设置相对采样权重，逗号分隔")
     parser.add_argument("--rounds", type=int, help="本次运行代数，0 表示持续运行")
-    parser.add_argument("--positions", type=int, help="每代深搜局面目标，0 表示关闭")
+    parser.add_argument("--positions", type=int, help="每代深搜局面软目标，0 表示按局数或并行规模自动决定")
     parser.add_argument("--replay-positions", type=int, help="滑窗最新局面数")
     parser.add_argument("--games", type=int, help="每代可选的开局上限，0 表示关闭")
     parser.add_argument("--parallel", type=int, help="自对弈并行槽位")
