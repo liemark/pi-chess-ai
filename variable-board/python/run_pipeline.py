@@ -221,7 +221,9 @@ def replay_window(stage, run_dir, size, number):
     contributions = {}
     remaining = size
     for generation in generations:
-        for wave in wave_files(generation, newest_first=True):
+        waves = wave_files(generation, newest_first=True)
+        waves.extend(wave_files(generation / "teacher-replay", newest_first=True))
+        for wave in waves:
             positions = read_wave_stats(wave)["positions"]
             take = min(positions, remaining)
             if take:
@@ -234,12 +236,36 @@ def replay_window(stage, run_dir, size, number):
     return shards, {"positions": size - remaining, "generations": contributions}
 
 
+def rotation_history(run_dir, number):
+    """Cache only published generations. A paused stage is accounted from its own waves."""
+    generations = sorted((g for g in run_dir.glob("gen-*")
+                          if g.name[4:].isdigit() and int(g.name[4:]) < number), reverse=True)
+    history = {}
+    pending = []
+    for generation in generations:
+        snapshot = generation / "rotation-history.json"
+        if snapshot.is_file():
+            history = {int(n): SizeHistory(**stats) for n, stats in
+                       json.loads(snapshot.read_text(encoding="utf-8")).items()}
+            break
+        pending.append(generation)
+    for generation in reversed(pending):
+        for wave in wave_files(generation):
+            stats = read_wave_stats(wave)
+            history.setdefault(stats["board_size"], SizeHistory()).add(stats)
+    if pending:
+        write_json(pending[0] / "rotation-history.json", {n: vars(stats) for n, stats in history.items()})
+    return history
+
+
 def collect_selfplay(previous, stage, number, options, stop):
     totals = dict(black_win=0, white_win=0, draw=0, positions=0)
     saved = set()
     wave = 0
     goal = position_goal(options.positions, options.games, options.parallel, options.board_sizes)
-    history = {size: SizeHistory() for size in options.board_sizes}
+    history = {} if options.games else rotation_history(options.run_dir, number)
+    for size in options.board_sizes:
+        history.setdefault(size, SizeHistory())
 
     def account(stats, index):
         ids = stats["game_ids"]
@@ -280,36 +306,32 @@ def collect_selfplay(previous, stage, number, options, stop):
         ids = (i for i in range(1, options.games + 1) if i not in saved)
         groups = selfplay_groups(ids, options.board_sizes, options.board_size_weights, options.parallel, seed)
     else:
-        remaining_history = max(0, options.replay_positions - totals["positions"])
-        for generation in sorted(options.run_dir.glob("gen-*"), reverse=True):
-            if remaining_history == 0:
-                break
-            for path in wave_files(generation, newest_first=True):
-                stats = read_wave_stats(path)
-                take = min(remaining_history, stats["positions"])
-                if stats["board_size"] in history:
-                    history[stats["board_size"]].add(stats, take)
-                remaining_history -= take
-                if remaining_history == 0:
-                    break
         groups = position_groups(options.board_sizes, options.board_size_weights, options.parallel,
-                                 seed, saved, history, options.replay_positions, goal)
+                                 seed, saved, history, goal)
     torch_backend = None
-    if options.selfplay_backend == "torch":
-        torch_backend = SelfplayTorchBackend(previous / "model.pt")
-    else:
-        from pichess_trt import TensorRTBackend
+    trt_failed_sizes = set()
 
     for size, group, capacity in groups:
         if stop() or reached_target():
             break
-        if torch_backend is None:
-            plan = prepare_engine(previous, size, options)
-            if stop():
-                break
-            backend = TensorRTBackend(plan, board_size=size)
-            capacity = min(capacity, backend.max_batch)
-        else:
+        backend = None
+        if options.selfplay_backend == "tensorrt" and size not in trt_failed_sizes:
+            try:
+                from pichess_trt import TensorRTBackend
+
+                plan = prepare_engine(previous, size, options)
+                if stop():
+                    break
+                backend = TensorRTBackend(plan, board_size=size)
+                capacity = min(capacity, backend.max_batch)
+            except (ImportError, OSError, RuntimeError, ValueError, AssertionError) as error:
+                trt_failed_sizes.add(size)
+                print(f"  {size}×{size} TensorRT 引擎不可用，本代该尺寸改用 PyTorch CUDA：{error}", flush=True)
+        if stop():
+            break
+        if backend is None:
+            if torch_backend is None:
+                torch_backend = SelfplayTorchBackend(previous / "model.pt")
             backend = torch_backend
         remaining = goal - totals["positions"] if goal else 0
         if remaining and not options.games:

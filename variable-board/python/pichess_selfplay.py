@@ -97,26 +97,27 @@ class SizeHistory:
             self.seconds += stats["selfplay_seconds"] * fraction
 
     def group_length(self, slots, target):
-        # Amortize the straggling games at the end. Limit a long visit to
-        # roughly ten minutes when at least two slot refills fit that budget.
+        # Refill a slot several times before paying the cost of draining it.
         if not self.positions:
-            return 2 * slots
+            return 6 * slots
         games = target * self.games / self.positions
         if self.seconds > 0:
-            games = min(games, 600 * self.timed_games / self.seconds)
-        return min(4 * slots, max(2 * slots, ceil(games)))
+            games = min(games, 1200 * self.timed_games / self.seconds)
+        return min(16 * slots, max(6 * slots, ceil(games)))
 
 
-def position_groups(sizes, weights, parallel, seed, saved, history, replay_positions, goal):
-    """Schedule full same-size waves against the weighted replay position counts."""
+def position_groups(sizes, weights, parallel, seed, saved, history, goal):
+    """Assign a long stint to the largest deficit in cumulative deep positions."""
     weights = dict(zip(sizes, weights or [1] * len(sizes)))
     order = np.random.default_rng(seed).permutation(sizes).tolist()
     # Disjoint streams let a paused generation reuse the unsaved IDs of each size.
     streams = {size: count(i + 1, len(sizes)) for i, size in enumerate(sizes)}
     while True:
-        size = min(order, key=lambda n: (history[n].positions / weights[n], -weights[n]))
+        horizon = sum(history[n].positions for n in sizes) + goal / 3
+        deficits = {n: horizon * weights[n] / sum(weights.values()) - history[n].positions for n in sizes}
+        size = max(order, key=deficits.get)
         capacity = size_batch_limit(parallel, size)
-        target = min(goal / 2, replay_positions * weights[size] / (2 * sum(weights.values())))
+        target = min(goal, max(goal / 3, deficits[size]))
         length = history[size].group_length(capacity, target)
         ids = (i for i in streams[size] if i not in saved)
         yield size, list(islice(ids, length)), capacity
@@ -190,11 +191,12 @@ def selfplay_games(backend, game_ids, board_size, parallel, shallow, deep, seed,
             if not rows and not moved:
                 raise RuntimeError("自对弈调度停滞")
             finished_games = []
-            positions += sum(len(active[index].samples) for index in completed)
-            if next_game is not None and position_limit and positions >= position_limit:
+            if (completed and next_game is not None and position_limit
+                    and positions + sum(len(game.samples) for game in active.values()) >= position_limit):
                 next_game = None
-                inference["stop_positions"] = positions
+                inference["stop_positions"] = positions + sum(len(game.samples) for game in active.values())
                 inference["in_flight_at_target"] = len(active) - len(completed)
+            positions += sum(len(active[index].samples) for index in completed)
             for index in completed:
                 game = active.pop(index)
                 finished_games.append(game)
