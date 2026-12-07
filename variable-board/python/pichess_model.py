@@ -12,7 +12,7 @@ from pichess_training_config import MODEL_DEFAULTS
 
 
 RUN_DIR = Path(__file__).resolve().parents[1] / "runs" / "variable"
-MODEL_VERSION = 3
+MODEL_VERSION = 4
 INPUT_NAME = "board"
 OUTPUT_NAMES = ("policy", "softpolicy", "value")
 
@@ -194,7 +194,7 @@ class AttentionWindows(nn.Module):
 
     def __init__(self):
         super().__init__()
-        for size in range(10, MAX_BOARD_SIZE + 1):
+        for size in range(9, MAX_BOARD_SIZE + 1):
             tile = self.width(size)
             for shifted in (False, True):
                 offset = tile // 2 if shifted else 0
@@ -256,7 +256,7 @@ class PiChessNet(nn.Module):
         self.final_norm = RMSNorm(num_filters)
         self.policy_head = nn.Linear(num_filters, 2 * len(Action))
         self.value_head = nn.Sequential(
-            nn.Linear(num_filters, num_filters),
+            nn.Linear(2 * num_filters, num_filters),
             nn.ReLU(inplace=True),
             nn.Linear(num_filters, 1),
         )
@@ -265,23 +265,25 @@ class PiChessNet(nn.Module):
         y, x = torch.meshgrid(indices, indices, indexing="ij")
         self.register_buffer("grid_coords", torch.stack([x, y]), persistent=False)
 
-    def forward(self, planes):
+    def forward(self, planes, local_nine=False):
         batch, _, board_size, _ = planes.shape
         if torch.onnx.is_in_onnx_export():
             # Each export fixes the spatial dimensions and keeps the batch axis dynamic.
             board_size = int(board_size)
+            local_nine = False
         coords = self.grid_coords[:, :board_size, :board_size] * (2 / (board_size - 1)) - 1
         coords = coords.unsqueeze(0).expand(batch, -1, -1, -1)
         tokens = torch.cat([planes, coords], dim=1).flatten(2).transpose(1, 2)
         tokens = self.input_projection(tokens)
         streams = tokens.unsqueeze(2).repeat(1, 1, self.n_streams, 1)
         for i, block in enumerate(self.blocks):
-            local = self.local_attention and board_size > 9 and i + 1 < len(self.blocks)
+            local = self.local_attention and (board_size > 9 or (board_size == 9 and local_nine)) and i + 1 < len(self.blocks)
             streams = block(streams, board_size, self.windows if local else None, bool(i % 2))
         tokens = self.final_norm(streams.mean(dim=2))
         policy, softpolicy = self.policy_head(tokens).transpose(1, 2).chunk(2, dim=1)
         action_count = len(Action) * board_size**2
-        value = self.value_head(tokens.mean(dim=1)).tanh()
+        pooled = torch.cat((tokens.mean(dim=1), tokens.amax(dim=1)), dim=1)
+        value = self.value_head(pooled).tanh()
         return policy.reshape(batch, action_count), softpolicy.reshape(batch, action_count), value
 
 
@@ -297,21 +299,24 @@ def encode_boards(boards, count=None):
 
 def save_checkpoint(path, model, generation):
     temporary = path.with_suffix(".tmp")
-    torch.save({"version": MODEL_VERSION if model.local_attention else 2, "generation": generation, "architecture": model.architecture,
+    torch.save({"version": MODEL_VERSION, "local_attention": model.local_attention, "generation": generation, "architecture": model.architecture,
                 "weights": model.state_dict()}, temporary)
     temporary.replace(path)
 
 
 def load_checkpoint(path, device="cpu"):
     checkpoint = torch.load(path, map_location=device, weights_only=True)
-    if checkpoint.get("version") not in (2, MODEL_VERSION):
+    if checkpoint.get("version") not in (2, 3, MODEL_VERSION):
         raise ValueError(f"需要可变棋盘版的 PyTorch 检查点：{path}")
     weights = checkpoint["weights"]
     architecture = checkpoint.get("architecture")
     if not isinstance(architecture, dict) or architecture.keys() != MODEL_DEFAULTS.keys():
         raise ValueError(f"模型结构参数不兼容：{path}")
     model = PiChessNet(**architecture).to(device)
-    model.local_attention = checkpoint["version"] == MODEL_VERSION
+    model.local_attention = checkpoint.get("local_attention", checkpoint["version"] >= 3)
+    if checkpoint["version"] < 4:
+        old = weights["value_head.0.weight"]
+        weights["value_head.0.weight"] = torch.cat((old, torch.zeros_like(old)), dim=1)
     model.load_state_dict(weights)
     return model.eval()
 

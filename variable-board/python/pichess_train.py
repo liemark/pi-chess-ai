@@ -89,6 +89,7 @@ def train(model, shards, options, seed, check_stop, report=None):
                   torch.optim.AdamW(other, lr=options.lr, weight_decay=options.weight_decay))
     scaler = torch.amp.GradScaler(device.type, enabled=device.type == "cuda")
     random = np.random.default_rng(seed)
+    route_random = np.random.default_rng(seed + 1)
     metrics = []
     step = 0
     last_report = 0.0
@@ -125,7 +126,8 @@ def train(model, shards, options, seed, check_stop, report=None):
                 soft_target = relative.pow(1 / options.soft_policy_temperature)
                 soft_target /= soft_target.sum(dim=1, keepdim=True)
                 with torch.autocast(device.type, enabled=device.type == "cuda"):
-                    policy, softpolicy, value = model(states)
+                    local_nine = states.shape[-1] == 9 and route_random.random() < 0.5
+                    policy, softpolicy, value = model(states, local_nine=local_nine)
                     p_loss = F.cross_entropy(policy, target_policy)
                     s_loss = F.cross_entropy(softpolicy, soft_target)
                     v_loss = F.mse_loss(value, target_value)
