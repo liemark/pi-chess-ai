@@ -88,6 +88,13 @@ def build_engine(checkpoint, onnx_path, plan_path, max_batch=512, opt_batch=32, 
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 1 << 30)
     config.builder_optimization_level = 2
     config.set_flag(trt.BuilderFlag.FP16)
+    config.set_flag(trt.BuilderFlag.OBEY_PRECISION_CONSTRAINTS)
+    for index in range(network.num_layers):
+        layer = network.get_layer(index)
+        if any(scope in layer.name for scope in ("/norm1/", "/norm2/", "/final_norm/")):
+            if layer.type in (trt.LayerType.ELEMENTWISE, trt.LayerType.REDUCE, trt.LayerType.UNARY):
+                layer.precision = trt.float32
+                layer.set_output_type(0, trt.float32)
     profile = builder.create_optimization_profile()
     profile.set_shape(INPUT_NAME, (1, *shape), (opt_batch, *shape), (max_batch, *shape))
     config.add_optimization_profile(profile)
@@ -100,9 +107,12 @@ def build_engine(checkpoint, onnx_path, plan_path, max_batch=512, opt_batch=32, 
     if serialized is None:
         raise RuntimeError("TensorRT 引擎编译失败")
     temporary = plan_path.with_suffix(".plan.tmp")
-    temporary.write_bytes(bytes(serialized))
-    verify_engine(model, temporary, max_batch, board_size)
-    temporary.replace(plan_path)
+    try:
+        temporary.write_bytes(bytes(serialized))
+        verify_engine(model, temporary, max_batch, board_size)
+        temporary.replace(plan_path)
+    finally:
+        temporary.unlink(missing_ok=True)
     if timing_path is not None:
         timing_temp = timing_path.with_suffix(".tmp")
         timing_temp.write_bytes(bytes(config.get_timing_cache().serialize()))
@@ -120,13 +130,14 @@ def verify_engine(model, path, max_batch, board_size):
     position = position.play(Action.KEEP_LARGE.at(middle, board_size))
     boards = [empty, position, position.play(Action.PLACE_SMALL.at(middle + 1, board_size))]
     largest_error = 0.0
-    for count in sorted({1, min(3, max_batch)}):
-        inputs = encode_boards(boards[:count])
+    for count in sorted({1, min(3, max_batch), max_batch}):
+        inputs = encode_boards([boards[index % len(boards)] for index in range(count)])
         expected = model(inputs)
         actual = backend(inputs)
         for name, reference, output in zip(OUTPUT_NAMES, expected, actual):
             output = output.float().cpu()
-            torch.testing.assert_close(output, reference.float(), atol=0.025, rtol=0.025, msg=f"TensorRT {name} mismatch")
+            torch.testing.assert_close(output, reference.float(), atol=0.025, rtol=0.025,
+                                       msg=lambda details: f"TensorRT {name}, batch {count}: {details}")
             largest_error = max(largest_error, float((output - reference).abs().max()))
     print(f"TensorRT 与 PyTorch 三个输出核对通过，最大绝对误差 {largest_error:.5f}", flush=True)
 
