@@ -10,7 +10,10 @@ from time import monotonic
 
 import torch
 
-from pichess_model import PiChessNet, SelfplayTorchBackend, latest_generation, load_checkpoint, save_checkpoint
+from pichess_model import (
+    MODEL_VERSION, LegacyCheckpointError, PiChessNet, SelfplayTorchBackend, latest_generation, load_checkpoint,
+    save_checkpoint,
+)
 from pichess_replay import read_wave_stats, reuse_wave_archive, wave_files
 from pichess_selfplay import SizeHistory, position_groups, save_wave, selfplay_games, selfplay_groups
 from pichess_train import train
@@ -102,10 +105,9 @@ def selected_architecture(options, previous=MODEL_DEFAULTS):
 def initial_generation(options):
     previous = latest_generation(options.run_dir)
     if previous is not None:
-        if any(getattr(options, key) for key in MODEL_DEFAULTS):
-            existing = load_checkpoint(previous / "model.pt").architecture
-            if selected_architecture(options, existing) != existing:
-                raise ValueError("要更改最新模型的大小，请使用「仅训练一代（跳过自对弈）」。")
+        existing = load_checkpoint(previous / "model.pt").architecture
+        if selected_architecture(options, existing) != existing:
+            raise ValueError("要更改最新模型的大小，请使用「仅训练一代（跳过自对弈）」。")
         return previous
     stage = options.run_dir / ".stage-000000"
     stage.mkdir(exist_ok=True)
@@ -185,12 +187,16 @@ def run_training_only(previous, options, stop):
     if previous is None:
         raise RuntimeError("请在已有棋谱和已发布模型的输出目录运行仅训练模式。")
     number = int(previous.name[4:]) + 1
-    model = load_checkpoint(previous / "model.pt")
-    architecture = selected_architecture(options, model.architecture)
+    try:
+        model = load_checkpoint(previous / "model.pt")
+    except LegacyCheckpointError:
+        model = None
+        print("  检测到旧版模型，保留棋谱并从新权重开始训练。", flush=True)
+    architecture = selected_architecture(options, model.architecture if model is not None else MODEL_DEFAULTS)
     source = {"mode": "train_only", "parent": previous.name, "architecture": architecture}
     fields = ("replay_positions", "epochs", "batch_size", "lr", "weight_decay", "policy_weight",
               "soft_policy_weight", "value_weight", "soft_policy_temperature", "max_batch", "opt_batch", "board_sizes", "seed")
-    settings = {**source, **{key: getattr(options, key) for key in fields}}
+    settings = {**source, "model_version": MODEL_VERSION, **{key: getattr(options, key) for key in fields}}
     digest = sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:12]
     stage = options.run_dir / f".train-only-{number:06d}-{digest}"
     stage.mkdir(exist_ok=True)
@@ -203,7 +209,7 @@ def run_training_only(previous, options, stop):
             destination = stage / wave.name
             if not destination.exists():
                 reuse_wave_archive(wave, destination)
-        if architecture != model.architecture:
+        if model is None or architecture != model.architecture:
             torch.manual_seed(options.seed + number)
             model = PiChessNet(**architecture)
             print(f"  新模型结构：{architecture}，以新权重开始训练", flush=True)
