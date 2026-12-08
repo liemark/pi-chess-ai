@@ -12,8 +12,7 @@ from pichess_training_config import MODEL_DEFAULTS
 
 
 RUN_DIR = Path(__file__).resolve().parents[1] / "runs" / "variable"
-MODEL_VERSION = 6
-NEIGHBORHOOD_WIDTH = 9
+MODEL_VERSION = 7
 INPUT_NAME = "board"
 OUTPUT_NAMES = ("policy", "softpolicy", "value")
 
@@ -21,6 +20,10 @@ OUTPUT_NAMES = ("policy", "softpolicy", "value")
 MIN_WAVELENGTH = 2.0
 # A quarter of the longest wavelength exceeds the largest axis span (24 squares).
 MAX_WAVELENGTH = 128.0
+
+
+class LegacyCheckpointError(ValueError):
+    """Version 6 used a different attention layout and coordinate scale."""
 
 
 class RMSNorm(nn.Module):
@@ -106,7 +109,7 @@ class PoPE2DAttention(nn.Module):
         self.out_proj = nn.Linear(dim, dim, bias=True)
         self.pos_manager = PoPEPositionalManager(self.head_dim)
 
-    def forward(self, x, board_size, mask=None):
+    def forward(self, x, board_size):
         b, n, d = x.shape
         h, hd = self.num_heads, self.head_dim
 
@@ -122,12 +125,10 @@ class PoPE2DAttention(nn.Module):
 
         if torch.onnx.is_in_onnx_export():
             scores = (q_p * self.scale) @ k_p.transpose(-1, -2)
-            if mask is not None:
-                scores = scores.masked_fill(~mask, -torch.inf)
             weights = scores.softmax(dim=-1)
             out = weights @ v
         else:
-            out = F.scaled_dot_product_attention(q_p, k_p, v, attn_mask=mask, scale=self.scale)
+            out = F.scaled_dot_product_attention(q_p, k_p, v, scale=self.scale)
         return self.out_proj(out.transpose(1, 2).reshape(b, n, d))
 
 
@@ -159,7 +160,7 @@ class AttnResBlock(nn.Module):
         # LayerScale: 用于稳定极深网络的训练
         self.gamma = nn.Parameter(torch.full((dim,), 1e-5))
 
-    def forward(self, x_stream, board_size, mask):
+    def forward(self, x_stream, board_size):
         """
         x_stream: (B, L, N, D) -> Batch, SeqLen, NumStreams, Dim
         """
@@ -170,7 +171,7 @@ class AttnResBlock(nn.Module):
         combined_input = x_stream.mean(dim=2)
 
         # 2. 变换层计算
-        attn_out = self.attn(self.norm1(combined_input), board_size, mask)
+        attn_out = self.attn(self.norm1(combined_input), board_size)
         ffn_out = self.mlp(self.norm2(combined_input + attn_out))
         # 增量信息 (New Content)
         delta = (attn_out + ffn_out) * self.gamma
@@ -189,27 +190,6 @@ class AttnResBlock(nn.Module):
         return x_stream_next + delta.unsqueeze(2)
 
 
-class SlidingNeighborhood(nn.Module):
-    """Give each square the same centered offsets, clipped at the board edges."""
-
-    def __init__(self):
-        super().__init__()
-        radius = NEIGHBORHOOD_WIDTH // 2
-        for size in range(radius + 2, MAX_BOARD_SIZE + 1):
-            squares = size**2
-            indices = torch.arange(squares)
-            distance = (indices[:, None] // size - indices[None, :] // size).abs().maximum(
-                (indices[:, None] % size - indices[None, :] % size).abs())
-            # An aligned row stride permits the CUDA memory-efficient SDPA kernel.
-            mask = torch.zeros(squares, (squares + 7) // 8 * 8, dtype=torch.bool)
-            mask[:, :squares] = distance <= radius
-            self.register_buffer(f"mask_{size}", mask, persistent=False)
-
-    def mask(self, size):
-        mask = getattr(self, f"mask_{size}", None)
-        return None if mask is None else mask[:, :size**2]
-
-
 class PiChessNet(nn.Module):
     def __init__(
         self,
@@ -223,7 +203,6 @@ class PiChessNet(nn.Module):
             raise ValueError("模型层数、宽度、头数和流数必须为正，且每个注意力头的宽度须为偶数。")
         self.architecture = dict(num_layers=num_layers, num_filters=num_filters, num_heads=num_heads, n_streams=n_streams)
         self.n_streams = n_streams
-        self.windows = SlidingNeighborhood()
         self.input_projection = nn.Sequential(
             nn.Linear(NUM_INPUT_CHANNELS + 2, num_filters),
             nn.ReLU(inplace=True),
@@ -250,15 +229,13 @@ class PiChessNet(nn.Module):
         if torch.onnx.is_in_onnx_export():
             # Each export fixes the spatial dimensions and keeps the batch axis dynamic.
             board_size = int(board_size)
-        coords = self.grid_coords[:, :board_size, :board_size] * (2 / (board_size - 1)) - 1
+        coords = self.grid_coords[:, :board_size, :board_size]
         coords = coords.unsqueeze(0).expand(batch, -1, -1, -1)
         tokens = torch.cat([planes, coords], dim=1).flatten(2).transpose(1, 2)
         tokens = self.input_projection(tokens)
         streams = tokens.unsqueeze(2).repeat(1, 1, self.n_streams, 1)
-        neighborhood = self.windows.mask(board_size)
-        for i, block in enumerate(self.blocks):
-            mask = neighborhood if i < len(self.blocks) - 1 else None
-            streams = block(streams, board_size, mask)
+        for block in self.blocks:
+            streams = block(streams, board_size)
         tokens = self.final_norm(streams.mean(dim=2))
         policy, softpolicy = self.policy_head(tokens).transpose(1, 2).chunk(2, dim=1)
         action_count = len(Action) * board_size**2
@@ -286,6 +263,8 @@ def save_checkpoint(path, model, generation):
 
 def load_checkpoint(path, device="cpu"):
     checkpoint = torch.load(path, map_location=device, weights_only=True)
+    if checkpoint.get("version") == 6:
+        raise LegacyCheckpointError(f"旧版模型使用滑动邻域和归一化坐标，请用 --train-only 复用棋谱训练新版模型：{path}")
     if checkpoint.get("version") != MODEL_VERSION:
         raise ValueError(f"需要当前版本的可变棋盘 PyTorch 检查点：{path}")
     weights = checkpoint["weights"]
