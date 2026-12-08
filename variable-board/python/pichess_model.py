@@ -159,7 +159,7 @@ class AttnResBlock(nn.Module):
         # LayerScale: 用于稳定极深网络的训练
         self.gamma = nn.Parameter(torch.full((dim,), 1e-5))
 
-    def forward(self, x_stream, board_size, windows=None, shifted=False):
+    def forward(self, x_stream, board_size, mask):
         """
         x_stream: (B, L, N, D) -> Batch, SeqLen, NumStreams, Dim
         """
@@ -170,11 +170,7 @@ class AttnResBlock(nn.Module):
         combined_input = x_stream.mean(dim=2)
 
         # 2. 变换层计算
-        normalized = self.norm1(combined_input)
-        if windows is None:
-            attn_out = self.attn(normalized, board_size)
-        else:
-            attn_out = windows(normalized, board_size, shifted, self.attn)
+        attn_out = self.attn(self.norm1(combined_input), board_size, mask)
         ffn_out = self.mlp(self.norm2(combined_input + attn_out))
         # 增量信息 (New Content)
         delta = (attn_out + ffn_out) * self.gamma
@@ -193,65 +189,25 @@ class AttnResBlock(nn.Module):
         return x_stream_next + delta.unsqueeze(2)
 
 
-class AttentionWindows(nn.Module):
-    """Pack real board squares into contiguous windows. Shift the seams on alternate blocks."""
-
-    def __init__(self, legacy=False):
-        super().__init__()
-        self.legacy = legacy
-        for size in range(9, MAX_BOARD_SIZE + 1):
-            tile = self.width(size)
-            for shifted in (False, True):
-                offset = tile // 2 if shifted else 0
-                starts = list(range(-offset, size, tile))
-                squares, restore = [], [0] * size**2
-                for top in starts:
-                    for left in starts:
-                        # Slide edge windows inwards. Each query owns one output even
-                        # where windows overlap, and no padded key enters a softmax.
-                        y0 = min(max(top, 0), size - tile)
-                        x0 = min(max(left, 0), size - tile)
-                        base = len(squares)
-                        for y in range(y0, y0 + tile):
-                            for x in range(x0, x0 + tile):
-                                squares.append(y * size + x)
-                                if top <= y < top + tile and left <= x < left + tile:
-                                    restore[y * size + x] = base + (y - y0) * tile + x - x0
-                self.register_buffer(f"take_{size}_{int(shifted)}", torch.tensor(squares), persistent=False)
-                self.register_buffer(f"back_{size}_{int(shifted)}", torch.tensor(restore), persistent=False)
-
-    def width(self, size):
-        return math.ceil(size / math.ceil(size / 8)) if self.legacy else min(8, size)
-
-    def forward(self, x, size, shifted, attention):
-        batch, _, dim = x.shape
-        tile = self.width(size)
-        take = getattr(self, f"take_{size}_{int(shifted)}")
-        back = getattr(self, f"back_{size}_{int(shifted)}")
-        windows = x.index_select(1, take).reshape(-1, tile**2, dim)
-        out = attention(windows, tile).reshape(batch, -1, dim)
-        return out.index_select(1, back)
-
-
 class SlidingNeighborhood(nn.Module):
     """Give each square the same centered offsets, clipped at the board edges."""
 
-    def __init__(self, width=NEIGHBORHOOD_WIDTH):
+    def __init__(self):
         super().__init__()
-        self.width = width
-        for size in range(width // 2 + 2, MAX_BOARD_SIZE + 1):
+        radius = NEIGHBORHOOD_WIDTH // 2
+        for size in range(radius + 2, MAX_BOARD_SIZE + 1):
             squares = size**2
             indices = torch.arange(squares)
             distance = (indices[:, None] // size - indices[None, :] // size).abs().maximum(
                 (indices[:, None] % size - indices[None, :] % size).abs())
             # An aligned row stride permits the CUDA memory-efficient SDPA kernel.
             mask = torch.zeros(squares, (squares + 7) // 8 * 8, dtype=torch.bool)
-            mask[:, :squares] = distance <= width // 2
+            mask[:, :squares] = distance <= radius
             self.register_buffer(f"mask_{size}", mask, persistent=False)
 
-    def forward(self, x, size, _shifted, attention):
+    def mask(self, size):
         mask = getattr(self, f"mask_{size}", None)
-        return attention(x, size, None if mask is None else mask[:, :size**2])
+        return None if mask is None else mask[:, :size**2]
 
 
 class PiChessNet(nn.Module):
@@ -267,7 +223,6 @@ class PiChessNet(nn.Module):
             raise ValueError("模型层数、宽度、头数和流数必须为正，且每个注意力头的宽度须为偶数。")
         self.architecture = dict(num_layers=num_layers, num_filters=num_filters, num_heads=num_heads, n_streams=n_streams)
         self.n_streams = n_streams
-        self.local_attention = True
         self.windows = SlidingNeighborhood()
         self.input_projection = nn.Sequential(
             nn.Linear(NUM_INPUT_CHANNELS + 2, num_filters),
@@ -300,11 +255,10 @@ class PiChessNet(nn.Module):
         tokens = torch.cat([planes, coords], dim=1).flatten(2).transpose(1, 2)
         tokens = self.input_projection(tokens)
         streams = tokens.unsqueeze(2).repeat(1, 1, self.n_streams, 1)
+        neighborhood = self.windows.mask(board_size)
         for i, block in enumerate(self.blocks):
-            local = self.local_attention and i + 1 < len(self.blocks)
-            if isinstance(self.windows, AttentionWindows):
-                local = local and board_size > (9 if self.windows.legacy else 8)
-            streams = block(streams, board_size, self.windows if local else None, bool(i % 2))
+            mask = neighborhood if i < len(self.blocks) - 1 else None
+            streams = block(streams, board_size, mask)
         tokens = self.final_norm(streams.mean(dim=2))
         policy, softpolicy = self.policy_head(tokens).transpose(1, 2).chunk(2, dim=1)
         action_count = len(Action) * board_size**2
@@ -325,27 +279,20 @@ def encode_boards(boards, count=None):
 
 def save_checkpoint(path, model, generation):
     temporary = path.with_suffix(".tmp")
-    version = MODEL_VERSION if isinstance(model.windows, SlidingNeighborhood) else (4 if model.windows.legacy else 5)
-    torch.save({"version": version, "local_attention": model.local_attention, "generation": generation, "architecture": model.architecture,
+    torch.save({"version": MODEL_VERSION, "generation": generation, "architecture": model.architecture,
                 "weights": model.state_dict()}, temporary)
     temporary.replace(path)
 
 
 def load_checkpoint(path, device="cpu"):
     checkpoint = torch.load(path, map_location=device, weights_only=True)
-    if checkpoint.get("version") not in (2, 3, 4, 5, MODEL_VERSION):
-        raise ValueError(f"需要可变棋盘版的 PyTorch 检查点：{path}")
+    if checkpoint.get("version") != MODEL_VERSION:
+        raise ValueError(f"需要当前版本的可变棋盘 PyTorch 检查点：{path}")
     weights = checkpoint["weights"]
     architecture = checkpoint.get("architecture")
     if not isinstance(architecture, dict) or architecture.keys() != MODEL_DEFAULTS.keys():
         raise ValueError(f"模型结构参数不兼容：{path}")
     model = PiChessNet(**architecture).to(device)
-    if checkpoint["version"] < MODEL_VERSION:
-        model.windows = AttentionWindows(legacy=checkpoint["version"] < 5).to(device)
-    model.local_attention = checkpoint.get("local_attention", checkpoint["version"] >= 3)
-    if checkpoint["version"] < 4:
-        old = weights["value_head.0.weight"]
-        weights["value_head.0.weight"] = torch.cat((old, torch.zeros_like(old)), dim=1)
     model.load_state_dict(weights)
     return model.eval()
 

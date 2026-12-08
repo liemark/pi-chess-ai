@@ -165,7 +165,6 @@ def train_checkpoint(previous, stage, number, options, stop, metadata, model=Non
     print(f"  训练窗口 {replay['positions']} 个局面，来自 {len(replay['generations'])} 代", flush=True)
     if model is None:
         model = load_checkpoint(previous / "model.pt")
-    model.local_attention = True
     architecture = model.architecture
     with (stage / "loss.jsonl").open("w", encoding="utf-8") as log:
         def report(epoch, step, stats):
@@ -221,9 +220,7 @@ def replay_window(stage, run_dir, size, number):
     contributions = {}
     remaining = size
     for generation in generations:
-        waves = wave_files(generation, newest_first=True)
-        waves.extend(wave_files(generation / "teacher-replay", newest_first=True))
-        for wave in waves:
+        for wave in wave_files(generation, newest_first=True):
             positions = read_wave_stats(wave)["positions"]
             take = min(positions, remaining)
             if take:
