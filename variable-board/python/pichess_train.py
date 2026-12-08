@@ -7,7 +7,7 @@ import torch
 from torch.nn import functional as F
 
 from pichess_game import Action, Board, validate_board_size
-from pichess_model import SlidingNeighborhood, encode_boards
+from pichess_model import encode_boards
 from pichess_training_config import size_batch_limit
 
 
@@ -82,8 +82,6 @@ def training_batches(path, batch_size, random, first_row=0):
 
 def train(model, shards, options, seed, check_stop, report=None):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if not isinstance(model.windows, SlidingNeighborhood):
-        model.windows = SlidingNeighborhood()
     model = model.to(device).train()
     matrices = [param for param in model.parameters() if param.ndim == 2]
     other = [param for param in model.parameters() if param.ndim != 2]
