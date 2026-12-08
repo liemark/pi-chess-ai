@@ -12,7 +12,8 @@ from pichess_training_config import MODEL_DEFAULTS
 
 
 RUN_DIR = Path(__file__).resolve().parents[1] / "runs" / "variable"
-MODEL_VERSION = 5
+MODEL_VERSION = 6
+NEIGHBORHOOD_WIDTH = 9
 INPUT_NAME = "board"
 OUTPUT_NAMES = ("policy", "softpolicy", "value")
 
@@ -105,7 +106,7 @@ class PoPE2DAttention(nn.Module):
         self.out_proj = nn.Linear(dim, dim, bias=True)
         self.pos_manager = PoPEPositionalManager(self.head_dim)
 
-    def forward(self, x, board_size):
+    def forward(self, x, board_size, mask=None):
         b, n, d = x.shape
         h, hd = self.num_heads, self.head_dim
 
@@ -120,10 +121,13 @@ class PoPE2DAttention(nn.Module):
         k_p = torch.cat([mu_k * cos_p, mu_k * sin_p], dim=-1)
 
         if torch.onnx.is_in_onnx_export():
-            weights = ((q_p * self.scale) @ k_p.transpose(-1, -2)).softmax(dim=-1)
+            scores = (q_p * self.scale) @ k_p.transpose(-1, -2)
+            if mask is not None:
+                scores = scores.masked_fill(~mask, -torch.inf)
+            weights = scores.softmax(dim=-1)
             out = weights @ v
         else:
-            out = F.scaled_dot_product_attention(q_p, k_p, v, scale=self.scale)
+            out = F.scaled_dot_product_attention(q_p, k_p, v, attn_mask=mask, scale=self.scale)
         return self.out_proj(out.transpose(1, 2).reshape(b, n, d))
 
 
@@ -229,6 +233,27 @@ class AttentionWindows(nn.Module):
         return out.index_select(1, back)
 
 
+class SlidingNeighborhood(nn.Module):
+    """Give each square the same centered offsets, clipped at the board edges."""
+
+    def __init__(self, width=NEIGHBORHOOD_WIDTH):
+        super().__init__()
+        self.width = width
+        for size in range(width // 2 + 2, MAX_BOARD_SIZE + 1):
+            squares = size**2
+            indices = torch.arange(squares)
+            distance = (indices[:, None] // size - indices[None, :] // size).abs().maximum(
+                (indices[:, None] % size - indices[None, :] % size).abs())
+            # An aligned row stride permits the CUDA memory-efficient SDPA kernel.
+            mask = torch.zeros(squares, (squares + 7) // 8 * 8, dtype=torch.bool)
+            mask[:, :squares] = distance <= width // 2
+            self.register_buffer(f"mask_{size}", mask, persistent=False)
+
+    def forward(self, x, size, _shifted, attention):
+        mask = getattr(self, f"mask_{size}", None)
+        return attention(x, size, None if mask is None else mask[:, :size**2])
+
+
 class PiChessNet(nn.Module):
     def __init__(
         self,
@@ -243,7 +268,7 @@ class PiChessNet(nn.Module):
         self.architecture = dict(num_layers=num_layers, num_filters=num_filters, num_heads=num_heads, n_streams=n_streams)
         self.n_streams = n_streams
         self.local_attention = True
-        self.windows = AttentionWindows()
+        self.windows = SlidingNeighborhood()
         self.input_projection = nn.Sequential(
             nn.Linear(NUM_INPUT_CHANNELS + 2, num_filters),
             nn.ReLU(inplace=True),
@@ -276,7 +301,9 @@ class PiChessNet(nn.Module):
         tokens = self.input_projection(tokens)
         streams = tokens.unsqueeze(2).repeat(1, 1, self.n_streams, 1)
         for i, block in enumerate(self.blocks):
-            local = self.local_attention and board_size > (9 if self.windows.legacy else 8) and i + 1 < len(self.blocks)
+            local = self.local_attention and i + 1 < len(self.blocks)
+            if isinstance(self.windows, AttentionWindows):
+                local = local and board_size > (9 if self.windows.legacy else 8)
             streams = block(streams, board_size, self.windows if local else None, bool(i % 2))
         tokens = self.final_norm(streams.mean(dim=2))
         policy, softpolicy = self.policy_head(tokens).transpose(1, 2).chunk(2, dim=1)
@@ -298,14 +325,15 @@ def encode_boards(boards, count=None):
 
 def save_checkpoint(path, model, generation):
     temporary = path.with_suffix(".tmp")
-    torch.save({"version": 4 if model.windows.legacy else MODEL_VERSION, "local_attention": model.local_attention, "generation": generation, "architecture": model.architecture,
+    version = MODEL_VERSION if isinstance(model.windows, SlidingNeighborhood) else (4 if model.windows.legacy else 5)
+    torch.save({"version": version, "local_attention": model.local_attention, "generation": generation, "architecture": model.architecture,
                 "weights": model.state_dict()}, temporary)
     temporary.replace(path)
 
 
 def load_checkpoint(path, device="cpu"):
     checkpoint = torch.load(path, map_location=device, weights_only=True)
-    if checkpoint.get("version") not in (2, 3, 4, MODEL_VERSION):
+    if checkpoint.get("version") not in (2, 3, 4, 5, MODEL_VERSION):
         raise ValueError(f"需要可变棋盘版的 PyTorch 检查点：{path}")
     weights = checkpoint["weights"]
     architecture = checkpoint.get("architecture")
@@ -313,7 +341,7 @@ def load_checkpoint(path, device="cpu"):
         raise ValueError(f"模型结构参数不兼容：{path}")
     model = PiChessNet(**architecture).to(device)
     if checkpoint["version"] < MODEL_VERSION:
-        model.windows = AttentionWindows(legacy=True).to(device)
+        model.windows = AttentionWindows(legacy=checkpoint["version"] < 5).to(device)
     model.local_attention = checkpoint.get("local_attention", checkpoint["version"] >= 3)
     if checkpoint["version"] < 4:
         old = weights["value_head.0.weight"]
