@@ -12,7 +12,7 @@ from pichess_training_config import MODEL_DEFAULTS
 
 
 RUN_DIR = Path(__file__).resolve().parents[1] / "runs" / "variable"
-MODEL_VERSION = 9
+MODEL_VERSION = 10
 INPUT_NAME = "board"
 OUTPUT_NAMES = ("policy", "softpolicy", "value")
 
@@ -23,7 +23,7 @@ MAX_WAVELENGTH = 128.0
 
 
 class LegacyCheckpointError(ValueError):
-    """The checkpoint predates four-direction coordinates."""
+    """The checkpoint predates six-coordinate inputs."""
 
 
 class RMSNorm(nn.Module):
@@ -204,7 +204,7 @@ class PiChessNet(nn.Module):
         self.architecture = dict(num_layers=num_layers, num_filters=num_filters, num_heads=num_heads, n_streams=n_streams)
         self.n_streams = n_streams
         self.input_projection = nn.Sequential(
-            nn.Linear(NUM_INPUT_CHANNELS + 4, num_filters),
+            nn.Linear(NUM_INPUT_CHANNELS + 6, num_filters),
             nn.ReLU(inplace=True),
             nn.Linear(num_filters, num_filters),
         )
@@ -230,7 +230,8 @@ class PiChessNet(nn.Module):
             # Each export fixes the spatial dimensions and keeps the batch axis dynamic.
             board_size = int(board_size)
         x, y = self.grid_coords[:, :board_size, :board_size].unbind(0)
-        coords = torch.stack((x, board_size - 1 - x, y, board_size - 1 - y))
+        center = (board_size - 1) / 2
+        coords = torch.stack((x - center, y - center, x, board_size - 1 - x, y, board_size - 1 - y))
         coords = coords.unsqueeze(0).expand(batch, -1, -1, -1)
         tokens = torch.cat([planes, coords], dim=1).flatten(2).transpose(1, 2)
         tokens = self.input_projection(tokens)
@@ -264,7 +265,7 @@ def save_checkpoint(path, model, generation):
 
 def load_checkpoint(path, device="cpu"):
     checkpoint = torch.load(path, map_location=device, weights_only=True)
-    if checkpoint.get("version") in (6, 7, 8):
+    if checkpoint.get("version") in (6, 7, 8, 9):
         raise LegacyCheckpointError(f"旧版模型的注意力布局或坐标编码不同，请用 --train-only 复用棋谱训练新版模型：{path}")
     if checkpoint.get("version") != MODEL_VERSION:
         raise ValueError(f"需要当前版本的可变棋盘 PyTorch 检查点：{path}")
