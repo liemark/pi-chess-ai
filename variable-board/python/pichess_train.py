@@ -160,6 +160,7 @@ def train(model, shards, options, seed, check_stop, report=None):
             report(epoch + 1, step, stats)
             last_report = monotonic()
         print(f"  Epoch {epoch + 1}/{options.epochs}，{samples} 样本，loss {stats['loss']:.4f}，"
-              f"policy {stats['policy']:.4f}，softpolicy {stats['softpolicy']:.4f}，value {stats['value']:.4f}",
+              f"policy {stats['policy']:.4f}，softpolicy {stats['softpolicy']:.4f}，value {stats['value']:.4f}，"
+              f"短期价值 {stats['short_value']:.4f}，不确定度误差 {stats['short_error']:.4f}",
               flush=True)
     return model.eval(), metrics
