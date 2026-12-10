@@ -37,6 +37,7 @@ struct Node {
     uint32_t first = NONE;
     uint16_t count = 0;
     int visits = 0;
+    float weight_sum = 0.0f;
     float value_sum = 0.0f;
     Proof proof;
 
@@ -44,7 +45,7 @@ struct Node {
         if (proof.known()) {
             return proof.value();
         }
-        return visits ? value_sum / visits : 0.0f;
+        return weight_sum > 0 ? value_sum / weight_sum : 0.0f;
     }
 };
 
@@ -87,12 +88,13 @@ class Search {
         return {};
     }
 
-    void backup(float value, Proof terminal = {}) {
+    void backup(float value, Proof terminal = {}, float weight = 1.0f) {
         bool new_proof = false;
         for (auto it = path.rbegin(); it != path.rend(); ++it) {
             Node& node = nodes[*it];
             ++node.visits;
-            node.value_sum += value;
+            node.weight_sum += weight;
+            node.value_sum += value * weight;
             value = -value;
             if (it == path.rbegin()) {
                 node.proof = terminal;
@@ -117,7 +119,7 @@ class Search {
     }
 
     uint32_t select(const Node& node) {
-        const float bonus = C_PUCT * std::sqrt(static_cast<float>(node.visits));
+        const float bonus = C_PUCT * std::sqrt(node.weight_sum);
         const float fpu = node.mean();
         float best_score = -std::numeric_limits<float>::infinity();
         auto best_edge = node.first;
@@ -128,7 +130,8 @@ class Search {
             }
             const int visits = edge.child == NONE ? 0 : nodes[edge.child].visits;
             const float q = visits ? -nodes[edge.child].mean() : fpu;
-            const float score = q + bonus * edge.prior / (1 + visits);
+            const float weight = edge.child == NONE ? 0.0f : nodes[edge.child].weight_sum;
+            const float score = q + bonus * edge.prior / (1 + weight);
             if (score > best_score) {
                 best_score = score;
                 best_edge = i;
@@ -217,7 +220,7 @@ public:
         return false;
     }
 
-    void feed(const float* logits, float value) {
+    void feed(const float* logits, float value, float weight) {
         const auto index = path.back();
         Node& node = nodes[index];
         uint8_t mask[MAX_ACTION_COUNT];
@@ -244,8 +247,11 @@ public:
         if (index == 0 && noise) {
             add_root_noise(node);
         }
-        backup(std::isfinite(value) ? std::clamp(value, -1.0f, 1.0f) : 0.0f);
+        backup(std::isfinite(value) ? std::clamp(value, -1.0f, 1.0f) : 0.0f, {},
+               std::isfinite(weight) ? std::clamp(weight, 0.5f, 2.0f) : 1.0f);
     }
+
+    float root_value() const { return nodes.front().mean(); }
 
     bool policy(float* output) const {
         if (target == 0 || (!nodes.front().proof.known() && nodes.front().visits < target)) {
@@ -374,14 +380,18 @@ int mcts_requests(void* batch, Board* boards) {
     return static_cast<int>(state.pending.size());
 }
 
-void mcts_feed(void* batch, const float* logits, const float* values, int action_count) {
+void mcts_feed_weighted(void* batch, const float* logits, const float* values, const float* weights, int action_count) {
     auto& state = *static_cast<Batch*>(batch);
     const int count = static_cast<int>(state.pending.size());
     #pragma omp parallel for if(count >= 16) num_threads(8)
     for (int i = 0; i < count; ++i) {
-        state.searches[state.pending[i]].feed(logits + i * action_count, values[i]);
+        state.searches[state.pending[i]].feed(logits + i * action_count, values[i], weights[i]);
     }
     state.pending.clear();
+}
+
+float mcts_root_value(void* batch, int game) {
+    return static_cast<Batch*>(batch)->searches[game].root_value();
 }
 
 bool mcts_policy(void* batch, int game, float* policy) {

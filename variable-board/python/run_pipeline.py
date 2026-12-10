@@ -11,7 +11,7 @@ from time import monotonic
 import torch
 
 from pichess_model import (
-    MODEL_VERSION, LegacyCheckpointError, PiChessNet, SelfplayTorchBackend, latest_generation, load_checkpoint,
+    MODEL_VERSION, PiChessNet, SelfplayTorchBackend, latest_generation, load_checkpoint,
     save_checkpoint,
 )
 from pichess_replay import read_wave_stats, reuse_wave_archive, wave_files
@@ -187,12 +187,8 @@ def run_training_only(previous, options, stop):
     if previous is None:
         raise RuntimeError("请在已有棋谱和已发布模型的输出目录运行仅训练模式。")
     number = int(previous.name[4:]) + 1
-    try:
-        model = load_checkpoint(previous / "model.pt")
-    except LegacyCheckpointError:
-        model = None
-        print("  检测到旧版模型，保留棋谱并从新权重开始训练。", flush=True)
-    architecture = selected_architecture(options, model.architecture if model is not None else MODEL_DEFAULTS)
+    model = load_checkpoint(previous / "model.pt")
+    architecture = selected_architecture(options, model.architecture)
     source = {"mode": "train_only", "parent": previous.name, "architecture": architecture}
     fields = ("replay_positions", "epochs", "batch_size", "lr", "weight_decay", "policy_weight",
               "soft_policy_weight", "value_weight", "soft_policy_temperature", "max_batch", "opt_batch", "board_sizes", "seed")
@@ -209,7 +205,7 @@ def run_training_only(previous, options, stop):
             destination = stage / wave.name
             if not destination.exists():
                 reuse_wave_archive(wave, destination)
-        if model is None or architecture != model.architecture:
+        if architecture != model.architecture:
             torch.manual_seed(options.seed + number)
             model = PiChessNet(**architecture)
             print(f"  新模型结构：{architecture}，以新权重开始训练", flush=True)

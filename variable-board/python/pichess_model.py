@@ -12,18 +12,14 @@ from pichess_training_config import MODEL_DEFAULTS
 
 
 RUN_DIR = Path(__file__).resolve().parents[1] / "runs" / "variable"
-MODEL_VERSION = 10
+MODEL_VERSION = 11
 INPUT_NAME = "board"
-OUTPUT_NAMES = ("policy", "softpolicy", "value")
+OUTPUT_NAMES = ("policy", "softpolicy", "value", "search_weight")
 
 
 MIN_WAVELENGTH = 2.0
 # A quarter of the longest wavelength exceeds the largest axis span (24 squares).
 MAX_WAVELENGTH = 128.0
-
-
-class LegacyCheckpointError(ValueError):
-    """The checkpoint predates six-coordinate inputs."""
 
 
 class RMSNorm(nn.Module):
@@ -219,12 +215,14 @@ class PiChessNet(nn.Module):
             nn.ReLU(inplace=True),
             nn.Linear(num_filters, 1),
         )
+        self.short_term_head = nn.Linear(2 * num_filters, 2)
+        self.register_buffer("uncertainty_ready", torch.tensor(False))
 
         indices = torch.arange(MAX_BOARD_SIZE, dtype=torch.float32)
         y, x = torch.meshgrid(indices, indices, indexing="ij")
         self.register_buffer("grid_coords", torch.stack([x, y]), persistent=False)
 
-    def forward(self, planes):
+    def forward(self, planes, auxiliary=False):
         batch, _, board_size, _ = planes.shape
         if torch.onnx.is_in_onnx_export():
             # Each export fixes the spatial dimensions and keeps the batch axis dynamic.
@@ -243,7 +241,13 @@ class PiChessNet(nn.Module):
         action_count = len(Action) * board_size**2
         pooled = torch.cat((tokens.mean(dim=1), tokens.amax(dim=1)), dim=1)
         value = self.value_head(pooled).tanh()
-        return policy.reshape(batch, action_count), softpolicy.reshape(batch, action_count), value
+        outputs = policy.reshape(batch, action_count), softpolicy.reshape(batch, action_count), value
+        short_value, error = self.short_term_head(pooled).float().split(1, dim=1)
+        error = F.softplus(error)
+        if auxiliary:
+            return (*outputs, short_value.tanh(), error)
+        weight = (1.0 / (0.5 + error.sqrt())).clamp(0.5, 2.0)
+        return (*outputs, torch.where(self.uncertainty_ready, weight, torch.ones_like(weight)))
 
 
 def encode_boards(boards, count=None):
@@ -265,8 +269,6 @@ def save_checkpoint(path, model, generation):
 
 def load_checkpoint(path, device="cpu"):
     checkpoint = torch.load(path, map_location=device, weights_only=True)
-    if checkpoint.get("version") in (6, 7, 8, 9):
-        raise LegacyCheckpointError(f"旧版模型的注意力布局或坐标编码不同，请用 --train-only 复用棋谱训练新版模型：{path}")
     if checkpoint.get("version") != MODEL_VERSION:
         raise ValueError(f"需要当前版本的可变棋盘 PyTorch 检查点：{path}")
     weights = checkpoint["weights"]

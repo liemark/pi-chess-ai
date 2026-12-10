@@ -34,7 +34,7 @@ class ModelOpponent:
         if cancel is not None and cancel.is_set():
             return None, self.name
         if self.source == "random":
-            logits, _, _ = self.backend(encode_boards([board]))
+            logits = self.backend(encode_boards([board]))[0]
             legal = torch.tensor(list(board.legal_mask()), dtype=torch.bool)
             probabilities = logits[0].masked_fill(~legal, -torch.inf).softmax(dim=0)
             action = torch.multinomial(probabilities, 1).item()
