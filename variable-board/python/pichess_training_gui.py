@@ -56,7 +56,14 @@ GROUPS = {
     ),
 }
 
-LOSS_FIELDS = {"总损失": "loss", "策略": "policy", "软策略": "softpolicy", "价值": "value"}
+LOSS_FIELDS = {
+    "总损失": "loss",
+    "策略": "policy",
+    "软策略": "softpolicy",
+    "价值": "value",
+    "短期价值": "short_value",
+    "不确定度误差": "short_error",
+}
 
 
 class LossPlot(ttk.Frame):
@@ -66,7 +73,7 @@ class LossPlot(ttk.Frame):
         self.metric = tk.StringVar(self, value="总损失")
         heading = ttk.Frame(self)
         heading.pack(fill="x")
-        picker = ttk.Combobox(heading, textvariable=self.metric, values=tuple(LOSS_FIELDS), width=10, state="readonly")
+        picker = ttk.Combobox(heading, textvariable=self.metric, values=tuple(LOSS_FIELDS), width=14, state="readonly")
         picker.pack(side="left")
         picker.bind("<<ComboboxSelected>>", self.draw)
         ttk.Button(heading, text="加载最近一代", command=open_history).pack(side="right")
@@ -90,10 +97,13 @@ class LossPlot(ttk.Frame):
             else:
                 self.points.append(data)
         latest = self.points[-1]
+        extra = "  ".join(f"{label} {latest[key]:.4f}" for label, key in LOSS_FIELDS.items()
+                          if key in ("short_value", "short_error") and key in latest)
         self.summary.configure(
             text=f"第 {latest['generation']} 代 · 训练轮 {latest['epoch']}/{latest['epochs']} · 步 {latest['step']:,}\n"
                  f"总损失 {latest['loss']:.4f}  策略 {latest['policy']:.4f}\n"
                  f"软策略 {latest['softpolicy']:.4f}  价值 {latest['value']:.4f}"
+                 + (f"\n{extra}" if extra else "")
         )
         self.draw()
 
@@ -105,8 +115,11 @@ class LossPlot(ttk.Frame):
             return
         left, right, top, bottom = 65, width - 19, 17, height - 49
         metric = LOSS_FIELDS[self.metric.get()]
-        steps = [point["step"] for point in self.points]
-        values = [point[metric] for point in self.points]
+        samples = [(point["step"], point[metric]) for point in self.points if metric in point]
+        if not samples:
+            canvas.create_text(width / 2, height / 2, text="本代没有记录此项损失", fill="#ced8da")
+            return
+        steps, values = zip(*samples)
         x0, x1 = steps[0], max(steps[0] + 1, steps[-1])
         low, high = min(values), max(values)
         margin = (high - low) * 0.07 if high > low else max(0.005, abs(low) * 0.02)

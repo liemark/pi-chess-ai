@@ -224,9 +224,6 @@ class PiChessNet(nn.Module):
 
     def forward(self, planes, auxiliary=False):
         batch, _, board_size, _ = planes.shape
-        if torch.onnx.is_in_onnx_export():
-            # Each export fixes the spatial dimensions and keeps the batch axis dynamic.
-            board_size = int(board_size)
         x, y = self.grid_coords[:, :board_size, :board_size].unbind(0)
         center = (board_size - 1) / 2
         coords = torch.stack((x - center, y - center, x, board_size - 1 - x, y, board_size - 1 - y))
@@ -244,7 +241,8 @@ class PiChessNet(nn.Module):
         outputs = policy.reshape(batch, action_count), softpolicy.reshape(batch, action_count), value
         short_value, error = self.short_term_head(pooled).float().split(1, dim=1)
         error = F.softplus(error)
-        if auxiliary:
+        # ONNX exposes only inference outputs. The legacy tracer passes the default flag as a tensor.
+        if not torch.onnx.is_in_onnx_export() and auxiliary:
             return (*outputs, short_value.tanh(), error)
         weight = (1.0 / (0.5 + error.sqrt())).clamp(0.5, 2.0)
         return (*outputs, torch.where(self.uncertainty_ready, weight, torch.ones_like(weight)))
