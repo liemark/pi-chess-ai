@@ -20,11 +20,13 @@ class Game:
     moves: list = field(default_factory=list)
     samples: list = field(default_factory=list)
     budget: int = 0
+    root_values: list = field(default_factory=list)
 
-    def record(self, simulations, action, policy, deep):
+    def record(self, simulations, action, policy, deep, root_value):
+        self.root_values.append(root_value)
         if simulations == deep:
             support = np.flatnonzero(policy).astype(np.uint16)
-            self.samples.append((self.board, support, policy[support]))
+            self.samples.append((self.board, support, policy[support], len(self.moves)))
         kind, square = decode_action(action, self.board.size)
         self.moves.append({"at": coordinate(square, self.board.size), "action": kind.name.lower(), "simulations": simulations})
         self.board = self.board.play(action)
@@ -182,7 +184,7 @@ def selfplay_games(backend, game_ids, board_size, parallel, shallow, deep, seed,
                     action = int(game.random.choice(len(policy), p=probabilities))
                 else:
                     action = int(policy.argmax())
-                game.record(game.budget, action, policy, deep)
+                game.record(game.budget, action, policy, deep, search.root_value(index))
                 if game.board.outcome != Result.IN_PROGRESS:
                     completed.append(index)
                 else:
@@ -222,15 +224,23 @@ def save_wave(path, games, generation, wave, *, selfplay_seconds=None):
     if any(game.board.size != board_size for game in games):
         raise ValueError("每批保存的棋谱须使用同一棋盘边长")
     positions, rows, probabilities, values = [], [], [], []
+    short_values = []
     offsets = [0]
     for game in games:
         winner = game.board.outcome.winner
-        for board, actions, policy in game.samples:
+        # Root evaluations alternate perspective. Use the exact terminal result for the tail.
+        short_value = 0.0 if winner is None else (1.0 if winner == game.board.turn else -1.0)
+        targets = []
+        for root_value in reversed(game.root_values):
+            short_value = (root_value - 3 * short_value) / 4
+            targets.append(short_value)
+        for board, actions, policy, ply in game.samples:
             positions.append(bytes(board))
             rows.append(actions)
             probabilities.append(policy)
             offsets.append(offsets[-1] + len(actions))
             values.append(0 if winner is None else (1 if winner == board.turn else -1))
+            short_values.append(targets[-1 - ply])
     arrays = dict(
         board_size=np.uint8(board_size),
         boards=np.frombuffer(b"".join(positions), dtype=np.uint8),
@@ -238,6 +248,7 @@ def save_wave(path, games, generation, wave, *, selfplay_seconds=None):
         actions=np.concatenate(rows) if rows else np.empty(0, dtype=np.uint16),
         probabilities=np.concatenate(probabilities) if probabilities else np.empty(0, dtype=np.float32),
         values=np.array(values, dtype=np.int8),
+        short_values=np.array(short_values, dtype=np.float32),
     )
     counts = {outcome.name.lower(): sum(game.board.outcome == outcome for game in games)
               for outcome in (Result.BLACK_WIN, Result.WHITE_WIN, Result.DRAW)}

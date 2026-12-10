@@ -54,6 +54,9 @@ def training_batches(path, batch_size, random, first_row=0):
         offsets, actions, probabilities, values = (
             data[key] for key in ("offsets", "actions", "probabilities", "values")
         )
+        short_values = data["short_values"]
+        if short_values.shape != values.shape or not np.isfinite(short_values).all():
+            raise ValueError(f"短期价值标签不兼容：{path}")
     squares = board_size**2
     action_count = len(Action) * squares
     symmetries = symmetry_maps(board_size)
@@ -77,6 +80,7 @@ def training_batches(path, batch_size, random, first_row=0):
             torch.from_numpy(inputs.reshape(count, -1, board_size, board_size)),
             torch.from_numpy(policies.reshape(count, action_count)),
             torch.from_numpy(values[rows, None].astype(np.float32)),
+            torch.from_numpy(short_values[rows, None].astype(np.float32)),
         )
 
 
@@ -99,7 +103,7 @@ def train(model, shards, options, seed, check_stop, report=None):
         values = (totals / samples).tolist()
         if not all(np.isfinite(values)):
             raise RuntimeError("出现非有限损失")
-        return dict(zip(("loss", "policy", "softpolicy", "value"), values), samples=samples)
+        return dict(zip(("loss", "policy", "softpolicy", "value", "short_value", "short_error"), values), samples=samples)
 
     def update(count):
         # Give each position equal weight, including the final partial update.
@@ -113,30 +117,33 @@ def train(model, shards, options, seed, check_stop, report=None):
         scaler.update()
 
     for epoch in range(options.epochs):
-        totals = torch.zeros(4, device=device)
+        totals = torch.zeros(6, device=device)
         samples = 0
         pending = 0
         for index in random.permutation(len(shards)):
             shard, first_row = shards[index]
-            for states, target_policy, target_value in training_batches(shard, options.batch_size, random, first_row):
+            for batch in training_batches(shard, options.batch_size, random, first_row):
                 check_stop()
-                states, target_policy, target_value = (x.to(device) for x in (states, target_policy, target_value))
+                states, target_policy, target_value, short_target = (x.to(device) for x in batch)
                 relative = target_policy / target_policy.amax(dim=1, keepdim=True)
                 soft_target = relative.pow(1 / options.soft_policy_temperature)
                 soft_target /= soft_target.sum(dim=1, keepdim=True)
                 with torch.autocast(device.type, enabled=device.type == "cuda"):
-                    policy, softpolicy, value = model(states)
+                    policy, softpolicy, value, short, error = model(states, auxiliary=True)
                     p_loss = F.cross_entropy(policy, target_policy)
                     s_loss = F.cross_entropy(softpolicy, soft_target)
                     v_loss = F.mse_loss(value, target_value)
-                    loss = options.policy_weight * p_loss + options.soft_policy_weight * s_loss + options.value_weight * v_loss
+                    short_loss = F.mse_loss(short, short_target)
+                    error_loss = F.smooth_l1_loss(error, (short.detach() - short_target).square())
+                    loss = (options.policy_weight * p_loss + options.soft_policy_weight * s_loss
+                            + options.value_weight * v_loss + short_loss + error_loss)
                 count = len(states)
                 scaler.scale(loss * (count / options.batch_size)).backward()
                 pending += count
                 if pending >= options.batch_size:
                     update(pending)
                     pending = 0
-                totals += torch.stack((loss.detach(), p_loss.detach(), s_loss.detach(), v_loss.detach())) * len(states)
+                totals += torch.stack((loss, p_loss, s_loss, v_loss, short_loss, error_loss)).detach() * len(states)
                 samples += len(states)
                 step += 1
                 now = monotonic()
@@ -146,6 +153,8 @@ def train(model, shards, options, seed, check_stop, report=None):
         if pending:
             update(pending)
         stats = measure(totals, samples)
+        stats["short_samples"] = samples
+        model.uncertainty_ready.fill_(True)
         metrics.append(stats)
         if report is not None:
             report(epoch + 1, step, stats)

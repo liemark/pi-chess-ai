@@ -16,7 +16,7 @@ def input_shape(board_size):
 
 def output_widths(board_size):
     actions = len(Action) * board_size**2
-    return dict(zip(OUTPUT_NAMES, (actions, actions, 1)))
+    return dict(zip(OUTPUT_NAMES, (actions, actions, 1, 1)))
 
 
 class OnnxBackend:
@@ -45,11 +45,11 @@ class OnnxBackend:
         if outputs.keys() != widths.keys() or any(
             output.type != "tensor(float)" or len(output.shape) != 2 for output in outputs.values()
         ):
-            raise ValueError("ONNX 模型须包含 policy、softpolicy 和 value 三个 pi 子棋输出")
+            raise ValueError("ONNX 模型须包含 policy、softpolicy、value 和 search_weight 输出")
         # The Torch exporter leaves the flattened policy widths symbolic.
         sample = self(torch.zeros(1, *input_shape(board_size)))
         if any(tuple(array.shape) != (1, widths[name]) for name, array in zip(OUTPUT_NAMES, sample)):
-            raise ValueError("ONNX 策略或价值输出尺寸与棋盘不一致")
+            raise ValueError("ONNX 输出尺寸与棋盘不一致")
 
     def __call__(self, boards):
         arrays = self.session.run(list(OUTPUT_NAMES), {INPUT_NAME: boards.numpy()})

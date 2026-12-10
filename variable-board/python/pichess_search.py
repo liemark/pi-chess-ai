@@ -30,6 +30,8 @@ class Analysis:
 
 def search_library():
     library = _core()
+    if not hasattr(library, "mcts_feed_weighted"):
+        raise RuntimeError("搜索 DLL 需要更新，请重新运行 c/build.ps1。")
     if library.mcts_create.argtypes is None:
         for name, result, arguments in (
             ("mcts_create", C.c_void_p, (C.c_int, C.c_uint32)),
@@ -37,7 +39,8 @@ def search_library():
             ("mcts_seed", None, (C.c_void_p, C.c_int, C.c_uint32)),
             ("mcts_start", None, (C.c_void_p, C.c_int, C.POINTER(Board), C.c_int, C.c_bool)),
             ("mcts_requests", C.c_int, (C.c_void_p, C.POINTER(Board))),
-            ("mcts_feed", None, (C.c_void_p, FLOAT_POINTER, FLOAT_POINTER, C.c_int)),
+            ("mcts_feed_weighted", None, (C.c_void_p, FLOAT_POINTER, FLOAT_POINTER, FLOAT_POINTER, C.c_int)),
+            ("mcts_root_value", C.c_float, (C.c_void_p, C.c_int)),
             ("mcts_policy", C.c_bool, (C.c_void_p, C.c_int, FLOAT_POINTER)),
             ("mcts_root_stats", C.c_int, (C.c_void_p, C.c_int, FLOAT_POINTER, INT_POINTER)),
             ("mcts_root_proofs", None, (C.c_void_p, C.c_int, INT_POINTER, INT_POINTER)),
@@ -76,14 +79,18 @@ class SearchBatch:
     def step(self, backend):
         count = self.library.mcts_requests(self.handle, self.requests)
         if count:
-            policy, _, value = backend(encode_boards(self.requests, count))
-            if policy.shape != (count, self.action_count) or value.shape != (count, 1):
+            policy, _, value, weight = backend(encode_boards(self.requests, count))
+            if policy.shape != (count, self.action_count) or value.shape != (count, 1) or weight.shape != (count, 1):
                 raise ValueError("模型输出尺寸与搜索批次不一致")
-            logits = policy.float().cpu().contiguous().numpy()
-            values = value.float().cpu().contiguous().numpy()
-            self.library.mcts_feed(self.handle, logits.ctypes.data_as(FLOAT_POINTER),
-                                   values.ctypes.data_as(FLOAT_POINTER), self.action_count)
+            logits, values, weights = (output.float().cpu().contiguous().numpy() for output in (policy, value, weight))
+            self.library.mcts_feed_weighted(
+                self.handle, logits.ctypes.data_as(FLOAT_POINTER), values.ctypes.data_as(FLOAT_POINTER),
+                weights.ctypes.data_as(FLOAT_POINTER), self.action_count,
+            )
         return count
+
+    def root_value(self, index):
+        return self.library.mcts_root_value(self.handle, index)
 
     def policy(self, index):
         if self.library.mcts_policy(self.handle, index, self.buffer_pointer):

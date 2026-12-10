@@ -139,7 +139,7 @@ def verify_engine(model, path, max_batch, board_size):
             torch.testing.assert_close(output, reference.float(), atol=0.025, rtol=0.025,
                                        msg=lambda details: f"TensorRT {name}, batch {count}: {details}")
             largest_error = max(largest_error, float((output - reference).abs().max()))
-    print(f"TensorRT 与 PyTorch 三个输出核对通过，最大绝对误差 {largest_error:.5f}", flush=True)
+    print(f"TensorRT 与 PyTorch 四个输出核对通过，最大绝对误差 {largest_error:.5f}", flush=True)
 
 
 if __name__ == "__main__":
