@@ -49,6 +49,17 @@ struct Node {
     }
 };
 
+struct PrefetchEdge {
+    uint8_t reservations = 0;
+    bool proposed = false;
+};
+
+struct PrefetchFrame {
+    Board board;
+    uint32_t node;
+    uint32_t incoming;
+};
+
 class Search {
     std::vector<Node> nodes;
     std::vector<Edge> edges;
@@ -58,6 +69,81 @@ class Search {
     Board leaf{};
     int target = 0;
     bool noise = false;
+    std::vector<PrefetchEdge> prefetch_edges;
+
+    static constexpr uint8_t NO_FRONTIER = std::numeric_limits<uint8_t>::max();
+
+    void reserve_prefetch(uint32_t index, uint8_t reservations, std::vector<uint32_t>& touched) {
+        PrefetchEdge& edge = prefetch_edges[index];
+        if (!edge.reservations) {
+            touched.push_back(index);
+        }
+        edge.reservations = reservations;
+    }
+
+    uint32_t select_prefetch(const Node& node) const {
+        const float bonus = C_PUCT * std::sqrt(node.weight_sum);
+        const float fpu = node.mean();
+        float best_score = -std::numeric_limits<float>::infinity();
+        uint32_t best_edge = NONE;
+        for (uint32_t i = node.first; i < node.first + node.count; ++i) {
+            const Edge& edge = edges[i];
+            const PrefetchEdge& pending = prefetch_edges[i];
+            if (pending.reservations == NO_FRONTIER || child_proof(edge).known()) {
+                continue;
+            }
+            const Node* child = edge.child == NONE ? nullptr : &nodes[edge.child];
+            if ((!child || !child->count) && (pending.proposed || pending.reservations)) {
+                continue;
+            }
+            const float q = child && child->visits ? -child->mean() : fpu;
+            const float weight = child ? child->weight_sum : 0.0f;
+            const float score = q + bonus * edge.prior / (1 + weight + pending.reservations);
+            if (score > best_score) {
+                best_score = score;
+                best_edge = i;
+            }
+        }
+        return best_edge;
+    }
+
+    bool propose(Board& board, std::vector<PrefetchFrame>& frames, std::vector<uint32_t>& touched) {
+        frames.clear();
+        frames.push_back({root, 0, NONE});
+        while (!frames.empty()) {
+            const PrefetchFrame& frame = frames.back();
+            const uint32_t index = select_prefetch(nodes[frame.node]);
+            if (index == NONE) {
+                if (frame.incoming != NONE) {
+                    reserve_prefetch(frame.incoming, NO_FRONTIER, touched);
+                }
+                frames.pop_back();
+                continue;
+            }
+
+            const Edge& edge = edges[index];
+            Board next = frame.board;
+            make_move(&next, edge.action);
+            if (edge.child != NONE && nodes[edge.child].count) {
+                frames.push_back({next, edge.child, index});
+                continue;
+            }
+
+            prefetch_edges[index].proposed = true;
+            if (next.result != IN_PROGRESS) {
+                continue;
+            }
+            for (const PrefetchFrame& step : frames) {
+                if (step.incoming != NONE) {
+                    const auto reservations = prefetch_edges[step.incoming].reservations;
+                    reserve_prefetch(step.incoming, static_cast<uint8_t>(reservations + 1), touched);
+                }
+            }
+            board = next;
+            return true;
+        }
+        return false;
+    }
 
     Proof solve(const Node& node) const {
         bool all_known = true;
@@ -189,6 +275,7 @@ public:
         noise = use_noise;
         nodes.clear();
         edges.clear();
+        prefetch_edges.clear();
         nodes.emplace_back();
     }
 
@@ -218,6 +305,36 @@ public:
             backup(terminal.value(), terminal);
         }
         return false;
+    }
+
+    int prefetch(Board* output, int capacity) {
+        capacity = std::min({capacity, target - nodes.front().visits - 1, int{NO_FRONTIER} - 2});
+        if (capacity <= 0 || path.size() < 2) {
+            return 0;
+        }
+
+        // This planner never expands tree nodes or writes to the real PUCT statistics.
+        prefetch_edges.resize(edges.size());
+        std::vector<uint32_t> touched;
+        for (size_t depth = 1; depth < path.size(); ++depth) {
+            const Node& parent = nodes[path[depth - 1]];
+            for (uint32_t i = parent.first; i < parent.first + parent.count; ++i) {
+                if (edges[i].child == path[depth]) {
+                    reserve_prefetch(i, 1, touched);
+                    break;
+                }
+            }
+        }
+
+        std::vector<PrefetchFrame> frames;
+        int count = 0;
+        while (count < capacity && propose(output[count], frames, touched)) {
+            ++count;
+        }
+        for (const uint32_t edge : touched) {
+            prefetch_edges[edge].reservations = 0;
+        }
+        return count;
     }
 
     void feed(const float* logits, float value, float weight) {
@@ -378,6 +495,14 @@ int mcts_requests(void* batch, Board* boards) {
         }
     }
     return static_cast<int>(state.pending.size());
+}
+
+int mcts_prefetch_candidates(void* batch, Board* boards, int capacity) {
+    auto& state = *static_cast<Batch*>(batch);
+    if (state.searches.size() != 1 || state.pending.size() != 1) {
+        return 0;
+    }
+    return state.searches.front().prefetch(boards, capacity);
 }
 
 void mcts_feed_weighted(void* batch, const float* logits, const float* values, const float* weights, int action_count) {

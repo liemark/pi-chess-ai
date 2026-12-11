@@ -3,7 +3,7 @@ import sys
 
 import torch
 
-from pichess_model import TorchBackend, encode_boards, latest_generation
+from pichess_model import SelfplayTorchBackend, TorchBackend, encode_boards, latest_generation
 from pichess_search import search_position
 from pichess_training_config import read_settings
 
@@ -14,6 +14,7 @@ class ModelOpponent:
         self.source = None
         self.key = None
         self.backend = None
+        self.prefetched_search = None
         self.name = ""
 
     def _prepare(self, source, backend, onnx_threads, board_size):
@@ -23,11 +24,21 @@ class ModelOpponent:
         key = (source, backend, onnx_threads, board_size)
         if key != self.key:
             self._load(source, backend, onnx_threads, board_size)
+            self.prefetched_search = None
+            if isinstance(self.backend, TorchBackend) and self.backend.device.type == "cuda":
+                from pichess_gui_search import PrefetchedSearch
+
+                self.prefetched_search = PrefetchedSearch.create(self.backend, board_size)
             self.key = key
+
+    def _search(self, board, simulations, cancel):
+        if self.prefetched_search is not None:
+            return self.prefetched_search.search(board, simulations, cancel)
+        return search_position(board, self.backend, simulations, cancel)
 
     def analyse(self, board, source, simulations, cancel, backend="auto", onnx_threads=2):
         self._prepare(source, backend, onnx_threads, board.size)
-        return search_position(board, self.backend, simulations, cancel), self.name
+        return self._search(board, simulations, cancel), self.name
 
     def choose(self, board, source, simulations, cancel=None, backend="auto", onnx_threads=2):
         self._prepare(source, backend, onnx_threads, board.size)
@@ -39,7 +50,7 @@ class ModelOpponent:
             probabilities = logits[0].masked_fill(~legal, -torch.inf).softmax(dim=0)
             action = torch.multinomial(probabilities, 1).item()
         else:
-            result = search_position(board, self.backend, simulations, cancel)
+            result = self._search(board, simulations, cancel)
             action = result.recommendation if result is not None else None
         return action, self.name
 
@@ -56,7 +67,7 @@ class ModelOpponent:
             elif path.suffix.lower() == ".plan":
                 backend, name = self._tensorrt(path, board_size), f"{path.name} · TensorRT"
             elif path.suffix.lower() in (".pt", ".pth"):
-                backend, name = TorchBackend(path), f"{path.name} · PyTorch"
+                backend, name = SelfplayTorchBackend(path, cuda_dtype=torch.float32), f"{path.name} · PyTorch"
             else:
                 raise ValueError(f"请选择 .onnx、.plan、.pt 或 .pth 模型：{path}")
         self.source, self.backend, self.name = source, backend, name
@@ -80,7 +91,7 @@ class ModelOpponent:
         choices = {
             "onnx": ("CPU ONNX", lambda: self._onnx(models / "model.onnx", threads, board_size)),
             "trt": ("TensorRT", lambda: self._tensorrt(models / "model.plan", board_size)),
-            "torch": ("PyTorch", lambda: TorchBackend(path / "model.pt")),
+            "torch": ("PyTorch", lambda: SelfplayTorchBackend(path / "model.pt", cuda_dtype=torch.float32)),
         }
         if preferred != "auto":
             name, load = choices[preferred]
@@ -95,4 +106,4 @@ class ModelOpponent:
                     return load(), name
                 except (ImportError, OSError, RuntimeError, ValueError) as error:
                     print(f"{name} 加载失败：{error}", file=sys.stderr)
-        return TorchBackend(path / "model.pt"), "PyTorch"
+        return choices["torch"][1](), "PyTorch"

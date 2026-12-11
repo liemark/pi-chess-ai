@@ -16,9 +16,11 @@ python .\python\pichess_gui.py --board-size 13
 
 GUI 根据训练配置的输出目录寻找最近完成的模型，也可以用 `--run-dir` 指定目录。自动模式优先加载与当前棋盘匹配的 ONNX 或 TensorRT 文件，缺少对应文件时用同一份 PyTorch 权重。手动加载的 ONNX 或 TensorRT 文件应与当前棋盘边长一致。
 
+使用 CUDA PyTorch 时，对弈和局面分析会提前批量评估候选叶子。原搜索选中某个叶子后才使用缓存的评估结果，访问次数和价值按实际选中的路径回传。加载重新编译的规则与搜索 DLL 后即可使用此功能。
+
 ## 自对弈与训练
 
-在支持 CUDA 的 NVIDIA GPU 上安装 CUDA 版 PyTorch。默认自对弈使用 PyTorch CUDA FP16 直接加载检查点。以下命令从 `variable-board/` 运行。
+在支持 CUDA 的 NVIDIA GPU 上安装 CUDA 版 PyTorch。默认自对弈使用 PyTorch CUDA FP16 直接加载检查点。每局按搜索次序逐个评估并回传叶子，多局的待评估叶子合成一个推理批次。以下命令从 `variable-board/` 运行。
 
 ```powershell
 python -m pip install "numpy>=1.26"
