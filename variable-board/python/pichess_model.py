@@ -303,8 +303,8 @@ class TorchBackend:
 class SelfplayTorchBackend(TorchBackend):
     """Replay hot inference shapes without relaunching every layer from Python."""
 
-    def __init__(self, path):
-        super().__init__(path, cuda_dtype=torch.float16)
+    def __init__(self, path, *, cuda_dtype=torch.float16):
+        super().__init__(path, cuda_dtype=cuda_dtype)
         self.size = None
         self.graphs = {}
         self.calls = {}
