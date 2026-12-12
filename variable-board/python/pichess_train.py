@@ -84,7 +84,7 @@ def training_batches(path, batch_size, random, first_row=0):
         )
 
 
-def train(model, shards, options, seed, check_stop, report=None):
+def train(model, shards, options, seed, check_stop, report=None, *, epoch_end=None, lr_schedule=None):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = model.to(device).train()
     matrices = [param for param in model.parameters() if param.ndim == 2]
@@ -117,6 +117,11 @@ def train(model, shards, options, seed, check_stop, report=None):
         scaler.update()
 
     for epoch in range(options.epochs):
+        if lr_schedule is not None:
+            rate = lr_schedule(epoch)
+            for optimizer in optimizers:
+                for group in optimizer.param_groups:
+                    group["lr"] = rate
         totals = torch.zeros(6, device=device)
         samples = 0
         pending = 0
@@ -156,6 +161,8 @@ def train(model, shards, options, seed, check_stop, report=None):
         stats["short_samples"] = samples
         model.uncertainty_ready.fill_(True)
         metrics.append(stats)
+        if epoch_end is not None:
+            epoch_end(epoch + 1, stats)
         if report is not None:
             report(epoch + 1, step, stats)
             last_report = monotonic()

@@ -3,7 +3,7 @@ import sys
 
 import torch
 
-from pichess_model import SelfplayTorchBackend, TorchBackend, encode_boards, latest_generation
+from pichess_model import SelfplayTorchBackend, TorchBackend, encode_boards, exported_model_dir, latest_generation
 from pichess_search import search_position
 from pichess_training_config import read_settings
 
@@ -87,7 +87,7 @@ class ModelOpponent:
         return TensorRTBackend(path, board_size=board_size)
 
     def _generation_backend(self, path, preferred, threads, board_size):
-        models = path / f"size-{board_size}"
+        models = exported_model_dir(path, board_size)
         choices = {
             "onnx": ("CPU ONNX", lambda: self._onnx(models / "model.onnx", threads, board_size)),
             "trt": ("TensorRT", lambda: self._tensorrt(models / "model.plan", board_size)),

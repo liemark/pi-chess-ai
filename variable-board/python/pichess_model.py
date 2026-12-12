@@ -12,7 +12,7 @@ from pichess_training_config import MODEL_DEFAULTS
 
 
 RUN_DIR = Path(__file__).resolve().parents[1] / "runs" / "variable"
-MODEL_VERSION = 11
+MODEL_VERSION = 12
 INPUT_NAME = "board"
 OUTPUT_NAMES = ("policy", "softpolicy", "value", "search_weight")
 
@@ -89,10 +89,7 @@ class PoPEPositionalManager(nn.Module):
 
 
 class PoPE2DAttention(nn.Module):
-    """
-    Softplus 只是为了防止负数产生的 π 相位
-    不如直接改用 TRT 高度优化的 ReLU
-    """
+    """Use ReLU magnitudes so the PoPE phase depends only on position."""
 
     def __init__(self, dim, num_heads):
         super().__init__()
@@ -145,7 +142,7 @@ class AttnResBlock(nn.Module):
         self.norm2 = RMSNorm(dim)
         self.mlp = nn.Sequential(
             nn.Linear(dim, 3 * dim),
-            nn.ReLU(inplace=True),
+            nn.SiLU(inplace=True),
             nn.Linear(3 * dim, dim)
         )
 
@@ -201,7 +198,7 @@ class PiChessNet(nn.Module):
         self.n_streams = n_streams
         self.input_projection = nn.Sequential(
             nn.Linear(NUM_INPUT_CHANNELS + 6, num_filters),
-            nn.ReLU(inplace=True),
+            nn.SiLU(inplace=True),
             nn.Linear(num_filters, num_filters),
         )
         self.blocks = nn.ModuleList(
@@ -212,7 +209,7 @@ class PiChessNet(nn.Module):
         self.policy_head = nn.Linear(num_filters, 2 * len(Action))
         self.value_head = nn.Sequential(
             nn.Linear(2 * num_filters, num_filters),
-            nn.ReLU(inplace=True),
+            nn.SiLU(inplace=True),
             nn.Linear(num_filters, 1),
         )
         self.short_term_head = nn.Linear(2 * num_filters, 2)
@@ -267,8 +264,9 @@ def save_checkpoint(path, model, generation):
 
 def load_checkpoint(path, device="cpu"):
     checkpoint = torch.load(path, map_location=device, weights_only=True)
-    if checkpoint.get("version") != MODEL_VERSION:
-        raise ValueError(f"需要当前版本的可变棋盘 PyTorch 检查点：{path}")
+    # Changing the parameter-free activations preserves the v11 weight layout.
+    if checkpoint.get("version") not in (11, MODEL_VERSION):
+        raise ValueError(f"需要兼容版本的可变棋盘 PyTorch 检查点：{path}")
     weights = checkpoint["weights"]
     architecture = checkpoint.get("architecture")
     if not isinstance(architecture, dict) or architecture.keys() != MODEL_DEFAULTS.keys():
@@ -276,6 +274,10 @@ def load_checkpoint(path, device="cpu"):
     model = PiChessNet(**architecture).to(device)
     model.load_state_dict(weights)
     return model.eval()
+
+
+def exported_model_dir(generation, board_size):
+    return generation / f"size-{board_size}" / f"v{MODEL_VERSION}"
 
 
 def latest_generation(run_dir=RUN_DIR, trained_only=False):

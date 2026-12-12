@@ -1,3 +1,4 @@
 c/build/
 python/pichess_variable_core.*
 runs/
+/.train-python

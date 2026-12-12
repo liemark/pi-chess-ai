@@ -11,6 +11,8 @@ if not exist "python\pichess_variable_core.dll" (
     if errorlevel 1 goto finish
 )
 
+if not defined PI_CHESS_PYTHON if exist ".train-python" set /p "PI_CHESS_PYTHON="<".train-python"
+
 if defined PI_CHESS_PYTHON (
     "%PI_CHESS_PYTHON%" -u "%ENTRY%" %*
 ) else (

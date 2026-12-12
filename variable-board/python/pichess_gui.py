@@ -108,7 +108,7 @@ class SearchSettings(simpledialog.Dialog):
 
 
 class PiChessGUI:
-    def __init__(self, root, mode, source="auto", simulations=200, analysis_simulations=None,
+    def __init__(self, root, mode, source="auto", simulations=2000, analysis_simulations=None,
                  backend="auto", onnx_threads=2, board_size=DEFAULT_BOARD_SIZE, run_dir=None):
         self.root = root
         self.size_selection = tk.IntVar(root, value=board_size)
@@ -145,7 +145,7 @@ class PiChessGUI:
         self._start_ai()
 
     def _build(self):
-        self.root.title("π 子棋 · 可变棋盘")
+        self.root.title("π 子棋")
         self.root.geometry("1060x755")
         self.root.minsize(820, 630)
         self.root.configure(bg=BG)
@@ -161,7 +161,7 @@ class PiChessGUI:
         header = tk.Frame(self.root, bg=BG)
         header.pack(fill="x", padx=25, pady=(17, 11))
         tk.Label(header, text="π", font=("Georgia", 33, "bold"), fg=GOLD, bg=BG).pack(side="left")
-        tk.Label(header, text="可变棋盘", font=(FONT, 22, "bold"), fg=TEXT, bg=BG).pack(side="left", padx=(9, 0))
+        tk.Label(header, text="子棋", font=(FONT, 22, "bold"), fg=TEXT, bg=BG).pack(side="left", padx=(9, 0))
         self.status = tk.Label(header, font=(FONT, 14, "bold"), fg=GOLD, bg=BG)
         self.status.pack(side="right", pady=(8, 0))
 
@@ -777,7 +777,7 @@ class PiChessGUI:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="π 子棋（可变棋盘）")
+    parser = argparse.ArgumentParser(description="π 子棋")
     parser.add_argument("--board-size", type=int, choices=range(MIN_BOARD_SIZE, MAX_BOARD_SIZE + 1),
                         default=DEFAULT_BOARD_SIZE, help="棋盘边长 4–25")
     parser.add_argument("--run-dir", type=Path, help="自动选择模型时使用的训练输出目录")
@@ -786,7 +786,7 @@ def main():
     model = parser.add_mutually_exclusive_group()
     model.add_argument("--model", type=Path, help="指定 .onnx、.plan 或 .pt/.pth 模型")
     model.add_argument("--random", action="store_true", help="使用随机初始化网络")
-    parser.add_argument("--simulations", type=int, default=200, help="训练模型每手的 MCTS 模拟数")
+    parser.add_argument("--simulations", type=int, default=2000, help="训练模型每手的 MCTS 模拟数")
     parser.add_argument("--analysis-simulations", type=int, help="分析的 MCTS 模拟数，默认与 --simulations 相同")
     parser.add_argument("--backend", choices=BACKENDS, default="auto", help="最新模型的推理后端")
     parser.add_argument("--onnx-threads", type=int, default=2, help="ONNX Runtime CPU 线程数")
