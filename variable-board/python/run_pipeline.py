@@ -11,8 +11,8 @@ from time import monotonic
 import torch
 
 from pichess_model import (
-    MODEL_VERSION, PiChessNet, SelfplayTorchBackend, latest_generation, load_checkpoint,
-    save_checkpoint,
+    MODEL_VERSION, PiChessNet, SelfplayTorchBackend, exported_model_dir, latest_generation,
+    load_checkpoint, save_checkpoint,
 )
 from pichess_replay import read_wave_stats, reuse_wave_archive, wave_files
 from pichess_selfplay import SizeHistory, position_groups, save_wave, selfplay_games, selfplay_groups
@@ -79,8 +79,8 @@ def write_json(path, data):
 def prepare_engine(generation, board_size, options):
     from pichess_trt import build_engine
 
-    directory = generation / f"size-{board_size}"
-    directory.mkdir(exist_ok=True)
+    directory = exported_model_dir(generation, board_size)
+    directory.mkdir(parents=True, exist_ok=True)
     path = directory / "model.plan"
     onnx = directory / "model.onnx"
     profile = directory / "profile.json"

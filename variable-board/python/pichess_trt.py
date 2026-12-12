@@ -68,6 +68,8 @@ class TensorRTBackend:
 
 
 def build_engine(checkpoint, onnx_path, plan_path, max_batch=512, opt_batch=32, timing_path=None, *, board_size):
+    import onnx
+
     shape = input_shape(validate_board_size(board_size))
     if not torch.cuda.is_available():
         raise RuntimeError("编译 TensorRT 引擎需要 NVIDIA CUDA GPU")
@@ -81,7 +83,8 @@ def build_engine(checkpoint, onnx_path, plan_path, max_batch=512, opt_batch=32, 
     builder = trt.Builder(logger)
     network = builder.create_network()
     parser = trt.OnnxParser(network, logger)
-    if not parser.parse(onnx_path.read_bytes()):
+    onnx_data = onnx_path.read_bytes()
+    if not parser.parse(onnx_data):
         errors = "\n".join(str(parser.get_error(i)) for i in range(parser.num_errors))
         raise RuntimeError(f"TensorRT 无法解析 ONNX\n{errors}")
     config = builder.create_builder_config()
@@ -89,12 +92,20 @@ def build_engine(checkpoint, onnx_path, plan_path, max_batch=512, opt_batch=32, 
     config.builder_optimization_level = 2
     config.set_flag(trt.BuilderFlag.FP16)
     config.set_flag(trt.BuilderFlag.OBEY_PRECISION_CONSTRAINTS)
+    softplus_outputs = {
+        output for node in onnx.load_model_from_string(onnx_data).graph.node
+        if node.op_type == "Softplus" for output in node.output
+    }
     for index in range(network.num_layers):
         layer = network.get_layer(index)
-        if any(scope in layer.name for scope in ("/norm1/", "/norm2/", "/final_norm/")):
-            if layer.type in (trt.LayerType.ELEMENTWISE, trt.LayerType.REDUCE, trt.LayerType.UNARY):
-                layer.precision = trt.float32
-                layer.set_output_type(0, trt.float32)
+        norm_math = layer.type in (trt.LayerType.ELEMENTWISE, trt.LayerType.REDUCE, trt.LayerType.UNARY) and any(
+            scope in layer.name for scope in ("/norm1/", "/norm2/", "/final_norm/")
+        )
+        # FP16 Softplus can round a small positive error to zero, saturating the search weight.
+        softplus = layer.type == trt.LayerType.ACTIVATION and layer.get_output(0).name in softplus_outputs
+        if norm_math or softplus:
+            layer.precision = trt.float32
+            layer.set_output_type(0, trt.float32)
     profile = builder.create_optimization_profile()
     profile.set_shape(INPUT_NAME, (1, *shape), (opt_batch, *shape), (max_batch, *shape))
     config.add_optimization_profile(profile)
